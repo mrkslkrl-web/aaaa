@@ -122,11 +122,13 @@ private fun SolcoRoot(vm: SolcoViewModel = viewModel()) {
         }
     }
 
-    // Automatically refresh Recent Plays & Now Playing whenever app returns to foreground
+    // Automatically rebind listener service if OS dropped it + refresh Recent Plays on resume
+    val appCtx = androidx.compose.ui.platform.LocalContext.current
     DisposableEffect(lifecycleOwner, state.phase) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && state.phase == "ready") {
-                if (System.currentTimeMillis() - state.lastSyncMs > 20_000L) {
+            if (event == Lifecycle.Event.ON_RESUME) {
+                app.solco.music.service.SolcoMediaListenerService.requestRebindIfNeeded(appCtx, forceToggle = false)
+                if (state.phase == "ready") {
                     vm.syncRecentAuto()
                 }
             }

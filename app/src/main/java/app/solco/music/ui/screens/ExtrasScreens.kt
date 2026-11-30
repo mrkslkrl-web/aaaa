@@ -1,6 +1,7 @@
 package app.solco.music.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -69,6 +70,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -97,7 +99,9 @@ import app.solco.music.data.repository.ImportSummary
 import app.solco.music.data.repository.SolcoUiSnapshot
 import app.solco.music.domain.ModelEngine
 import app.solco.music.domain.TextNormalizer
+import app.solco.music.service.LocalScrobbleBus
 import app.solco.music.service.ScrobblerPrefs
+import app.solco.music.service.SolcoMediaListenerService
 import app.solco.music.ui.SolcoViewModel
 import app.solco.music.ui.components.CoverArt
 import app.solco.music.ui.components.EmptyPlaceholder
@@ -878,16 +882,23 @@ fun SettingsScreen(
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val isServiceConnected by LocalScrobbleBus.isConnected.collectAsState()
     var hasNotifPerm by remember { mutableStateOf(ScrobblerPrefs.hasNotificationListenerPermission(context)) }
+    var ignoringBattery by remember { mutableStateOf(ScrobblerPrefs.isIgnoringBatteryOptimizations(context)) }
     var directEnabled by remember { mutableStateOf(ScrobblerPrefs.isEnabled(context)) }
     var detectedApps by remember { mutableStateOf(ScrobblerPrefs.getDetectedApps(context)) }
+    var todayDirectCount by remember { mutableIntStateOf(ScrobblerPrefs.getTodayCount(context)) }
+    var lastDirectInfo by remember { mutableStateOf(ScrobblerPrefs.getLastScrobbleInfo(context)) }
 
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, ev ->
             if (ev == Lifecycle.Event.ON_RESUME) {
                 hasNotifPerm = ScrobblerPrefs.hasNotificationListenerPermission(context)
+                ignoringBattery = ScrobblerPrefs.isIgnoringBatteryOptimizations(context)
                 directEnabled = ScrobblerPrefs.isEnabled(context)
                 detectedApps = ScrobblerPrefs.getDetectedApps(context)
+                todayDirectCount = ScrobblerPrefs.getTodayCount(context)
+                lastDirectInfo = ScrobblerPrefs.getLastScrobbleInfo(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
@@ -908,10 +919,15 @@ fun SettingsScreen(
 
         // Direct Android MediaSession Scrobbler (Spotishit / Spotify / YouTube Music / any player!)
         item {
-            val active = hasNotifPerm && directEnabled
+            val active = hasNotifPerm && directEnabled && isServiceConnected
+            val statusColor = when {
+                active -> SolcoColors.AccentMint
+                hasNotifPerm && directEnabled && !isServiceConnected -> SolcoColors.AccentCoral
+                else -> SolcoColors.AccentAmber
+            }
             GlassCard(
                 glowBorder = true,
-                accentColor = if (active) SolcoColors.AccentMint else SolcoColors.AccentAmber
+                accentColor = statusColor
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -922,17 +938,20 @@ fun SettingsScreen(
                         Icon(
                             Icons.Rounded.Equalizer,
                             contentDescription = null,
-                            tint = if (active) SolcoColors.AccentMint else SolcoColors.AccentAmber
+                            tint = statusColor
                         )
                         Column {
                             Text("Tracciamento diretto", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                text = if (active) "ATTIVO · Registra Spotishit, Spotify e ogni player"
-                                else if (!hasNotifPerm) "PERMESSO NECESSARIO"
-                                else "DISATTIVATO",
+                                text = when {
+                                    !hasNotifPerm -> "PERMESSO NECESSARIO"
+                                    !directEnabled -> "DISATTIVATO"
+                                    isServiceConnected -> "CONNESSO E ATTIVO · Oggi: $todayDirectCount ascolti"
+                                    else -> "SCOLLEGATO DA ANDROID — tocca Ricollega"
+                                },
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = if (active) SolcoColors.AccentMint else SolcoColors.AccentAmber
+                                color = statusColor
                             )
                         }
                     }
@@ -952,9 +971,19 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Rileva automaticamente ciò che ascolti sul telefono da Spotishit, Spotify o qualsiasi app musicale e lo salva in Solco in tempo reale (deduplicato automaticamente se usi anche Last.fm).",
+                    "Rileva automaticamente ciò che ascolti sul telefono da Spotishit, Spotify o qualsiasi app musicale anche a schermo spento.",
                     style = MaterialTheme.typography.bodyMedium
                 )
+                lastDirectInfo.first?.let { lastTxt ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Ultimo registrato: $lastTxt",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SolcoColors.AccentCyan,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 if (!hasNotifPerm) {
                     Button(
@@ -973,6 +1002,57 @@ fun SettingsScreen(
                         )
                     }
                 } else {
+                    if (!isServiceConnected) {
+                        Button(
+                            onClick = {
+                                SolcoMediaListenerService.requestRebindIfNeeded(context, forceToggle = true)
+                                vm.showToast("Ricollegamento servizio richiesto! Se resta scollegato, disattiva e riattiva Solco nelle notifiche.")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentCoral)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Ricollega servizio ora", color = Color.White, fontWeight = FontWeight.ExtraBold)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
+
+                    if (!ignoringBattery) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                            Uri.parse("package:${context.packageName}")
+                                        )
+                                    )
+                                }.onFailure {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "Disattiva risparmio batteria per Solco (consigliato!)",
+                                color = SolcoColors.AccentAmber,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    } else {
+                        Text(
+                            "✓ Batteria senza restrizioni (non viene chiuso in background)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SolcoColors.AccentMint
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+
                     if (detectedApps.isNotEmpty()) {
                         Text(
                             "App musicali rilevate sul telefono:",

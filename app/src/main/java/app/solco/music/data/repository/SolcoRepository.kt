@@ -316,7 +316,7 @@ class SolcoRepository(
         if (firebase.currentSession() == null) return@withContext
         val lfmCfg = _state.value.lastFmConfig
         if (lfmCfg.user.isBlank() || lfmCfg.key.isBlank()) {
-            if (_state.value.model.unresolved.isNotEmpty()) runSmartMatcher(maxItems = 25)
+            if (_state.value.model.unresolved.isNotEmpty()) runSmartMatcher(maxItems = 150)
             return@withContext
         }
         if (syncMutex.isLocked) return@withContext
@@ -333,7 +333,7 @@ class SolcoRepository(
             }
         }
         if (hasNewUnresolved || _state.value.model.unresolved.isNotEmpty()) {
-            runSmartMatcher(maxItems = 25)
+            runSmartMatcher(maxItems = 150)
         }
     }
 
@@ -371,8 +371,8 @@ class SolcoRepository(
             rebuildModel()
             _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
         }
-        if (runMatcher && changed) {
-            runSmartMatcher(maxItems = 15)
+        if (runMatcher && (changed || _state.value.model.unresolved.isNotEmpty())) {
+            runSmartMatcher(maxItems = 150)
         }
         if (flushCloud && firebase.currentSession() != null) {
             runCatching { flushOutbox() }

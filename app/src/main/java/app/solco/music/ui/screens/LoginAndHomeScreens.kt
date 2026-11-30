@@ -58,6 +58,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -328,6 +329,7 @@ fun HomeScreen(
     val hasDirectPerm = remember(state.lastSyncMs) {
         app.solco.music.service.ScrobblerPrefs.hasNotificationListenerPermission(homeCtx)
     }
+    val listenerConnected by app.solco.music.service.LocalScrobbleBus.isConnected.collectAsState()
 
     LazyColumn(
         modifier = Modifier
@@ -522,6 +524,18 @@ fun HomeScreen(
                     text = "Attiva tracciamento diretto per contare anche Spotishit e ogni app musicale",
                     tint = SolcoColors.AccentMint,
                     onClick = { onNavigate("settings") }
+                )
+            }
+        } else if (!listenerConnected) {
+            item {
+                ActionNoticeBanner(
+                    icon = Icons.Rounded.Equalizer,
+                    text = "Tracciamento ascolti scollegato da Android — tocca qui per ricollegarlo subito",
+                    tint = SolcoColors.AccentCoral,
+                    onClick = {
+                        app.solco.music.service.SolcoMediaListenerService.requestRebindIfNeeded(homeCtx, forceToggle = true)
+                        onNavigate("settings")
+                    }
                 )
             }
         }
