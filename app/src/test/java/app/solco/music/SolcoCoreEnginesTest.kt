@@ -273,4 +273,116 @@ class SolcoCoreEnginesTest {
         assertEquals(180_000L + 208_000L, stats.totalMs)
         assertEquals(2, stats.artist[spArtId]?.plays)
     }
+
+    @Test
+    fun scrobbleTracker_ignoresPausedEventsFromOtherApps() {
+        val tracker = app.solco.music.service.ScrobbleSessionTracker()
+
+        // Spotishit starts playing track at t=10_000ms
+        val r1 = tracker.onMediaUpdate(
+            pkg = "com.spotishit.app", artist = "Marracash", track = "Crudelia", album = "Persona",
+            durationMs = 200_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 0L, nowRt = 10_000L, nowSec = 1700000000L
+        )
+        assertNull(r1.committedScrobble)
+        assertTrue(r1.isPlayingNow)
+
+        // 10s later, YouTube emits a PAUSED update — MUST NOT touch Spotishit's active session!
+        val r2 = tracker.onMediaUpdate(
+            pkg = "com.google.android.youtube", artist = "Some Channel", track = "Some Video", album = "",
+            durationMs = 600_000L, artUri = null,
+            isPlaying = false, isBuffering = false, isPausedOrStopped = true,
+            positionMs = 50_000L, nowRt = 20_000L, nowSec = 1700000010L
+        )
+        assertNull(r2.committedScrobble)
+        assertEquals("com.spotishit.app", tracker.currentSession?.pkg)
+        assertTrue(r2.isPlayingNow)
+
+        // 21s later (31s total on Spotishit), heartbeat tick fires -> MUST commit scrobble!
+        val committed = tracker.onTick(nowRt = 41_000L)
+        assertNotNull(committed)
+        assertEquals("Crudelia", committed?.track)
+        assertEquals("Marracash", committed?.artist)
+    }
+
+    @Test
+    fun scrobbleTracker_handlesSeekbarTicksBufferingAndScreenOffSwitch() {
+        val tracker = app.solco.music.service.ScrobbleSessionTracker()
+
+        // Song 1 starts at rt=0
+        tracker.onMediaUpdate(
+            pkg = "com.spotishit.app", artist = "Sfera Ebbasta", track = "Visiera a Becco", album = "",
+            durationMs = 180_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 0L, nowRt = 0L, nowSec = 1700000000L
+        )
+
+        // Player sends seekbar tick every 5s up to 20s
+        for (sec in listOf(5L, 10L, 15L, 20L)) {
+            val r = tracker.onMediaUpdate(
+                pkg = "com.spotishit.app", artist = "Sfera Ebbasta", track = "Visiera a Becco", album = "",
+                durationMs = 180_000L, artUri = null,
+                isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+                positionMs = sec * 1000L, nowRt = sec * 1000L, nowSec = 1700000000L + sec
+            )
+            assertNull(r.committedScrobble)
+        }
+
+        // Brief buffering for 4s (rt=20s..24s) -> must NOT count buffering time and must NOT clear session
+        val rBuf = tracker.onMediaUpdate(
+            pkg = "com.spotishit.app", artist = "Sfera Ebbasta", track = "Visiera a Becco", album = "",
+            durationMs = 180_000L, artUri = null,
+            isPlaying = false, isBuffering = true, isPausedOrStopped = false,
+            positionMs = 20_000L, nowRt = 20_000L, nowSec = 1700000020L
+        )
+        assertFalse(rBuf.clearNowPlaying)
+
+        // Resumes playing at rt=24s (still 20s accumulated)
+        tracker.onMediaUpdate(
+            pkg = "com.spotishit.app", artist = "Sfera Ebbasta", track = "Visiera a Becco", album = "",
+            durationMs = 180_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 20_000L, nowRt = 24_000L, nowSec = 1700000024L
+        )
+
+        // Screen off -> no timer fires, then Song 2 starts at rt=45s (20s + 21s = 41s played on Song 1!)
+        val rSwitch = tracker.onMediaUpdate(
+            pkg = "com.spotishit.app", artist = "Sfera Ebbasta", track = "Tran Tran", album = "",
+            durationMs = 200_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 0L, nowRt = 45_000L, nowSec = 1700000045L
+        )
+        assertNotNull(rSwitch.committedScrobble)
+        assertEquals("Visiera a Becco", rSwitch.committedScrobble?.track)
+        assertEquals("Tran Tran", tracker.currentSession?.track)
+    }
+
+    @Test
+    fun scrobbleTracker_detectsTrackRepeatAfterScrobble() {
+        val tracker = app.solco.music.service.ScrobbleSessionTracker()
+
+        tracker.onMediaUpdate(
+            pkg = "com.spotishit.app", artist = "Tedua", track = "Hoe", album = "La Divina Commedia",
+            durationMs = 190_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 0L, nowRt = 0L, nowSec = 1700000000L
+        )
+        val first = tracker.onTick(nowRt = 35_000L)
+        assertNotNull(first)
+
+        // User replays the exact same song from position 1000ms at rt=180s
+        val repeat = tracker.onMediaUpdate(
+            pkg = "com.spotishit.app", artist = "Tedua", track = "Hoe", album = "La Divina Commedia",
+            durationMs = 190_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 1_000L, nowRt = 180_000L, nowSec = 1700000180L
+        )
+        assertFalse(repeat.activeSession?.scrobbled ?: true)
+
+        val second = tracker.onTick(nowRt = 215_000L)
+        assertNotNull(second)
+        assertEquals(1700000180L, second?.uts)
+    }
 }
+

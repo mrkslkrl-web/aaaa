@@ -1,7 +1,9 @@
 package app.solco.music.ui.screens
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -883,19 +885,36 @@ fun SettingsScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val isServiceConnected by LocalScrobbleBus.isConnected.collectAsState()
+    val isForegroundProtected by LocalScrobbleBus.isForegroundProtected.collectAsState()
     var hasNotifPerm by remember { mutableStateOf(ScrobblerPrefs.hasNotificationListenerPermission(context)) }
+    var hasPostNotifPerm by remember { mutableStateOf(ScrobblerPrefs.hasPostNotificationsPermission(context)) }
     var ignoringBattery by remember { mutableStateOf(ScrobblerPrefs.isIgnoringBatteryOptimizations(context)) }
     var directEnabled by remember { mutableStateOf(ScrobblerPrefs.isEnabled(context)) }
+    var keepAliveNotif by remember { mutableStateOf(ScrobblerPrefs.isKeepAliveNotificationEnabled(context)) }
     var detectedApps by remember { mutableStateOf(ScrobblerPrefs.getDetectedApps(context)) }
     var todayDirectCount by remember { mutableIntStateOf(ScrobblerPrefs.getTodayCount(context)) }
     var lastDirectInfo by remember { mutableStateOf(ScrobblerPrefs.getLastScrobbleInfo(context)) }
+
+    val postNotifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasPostNotifPerm = granted || ScrobblerPrefs.hasPostNotificationsPermission(context)
+        if (hasPostNotifPerm) {
+            keepAliveNotif = true
+            ScrobblerPrefs.setKeepAliveNotificationEnabled(context, true)
+            SolcoMediaListenerService.refreshNotification(context)
+            vm.showToast("Notifica live silenziosa attivata!")
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, ev ->
             if (ev == Lifecycle.Event.ON_RESUME) {
                 hasNotifPerm = ScrobblerPrefs.hasNotificationListenerPermission(context)
+                hasPostNotifPerm = ScrobblerPrefs.hasPostNotificationsPermission(context)
                 ignoringBattery = ScrobblerPrefs.isIgnoringBatteryOptimizations(context)
                 directEnabled = ScrobblerPrefs.isEnabled(context)
+                keepAliveNotif = ScrobblerPrefs.isKeepAliveNotificationEnabled(context)
                 detectedApps = ScrobblerPrefs.getDetectedApps(context)
                 todayDirectCount = ScrobblerPrefs.getTodayCount(context)
                 lastDirectInfo = ScrobblerPrefs.getLastScrobbleInfo(context)
@@ -946,6 +965,7 @@ fun SettingsScreen(
                                 text = when {
                                     !hasNotifPerm -> "PERMESSO NECESSARIO"
                                     !directEnabled -> "DISATTIVATO"
+                                    isServiceConnected && isForegroundProtected -> "PROTETTO E ATTIVO · Oggi: $todayDirectCount ascolti"
                                     isServiceConnected -> "CONNESSO E ATTIVO · Oggi: $todayDirectCount ascolti"
                                     else -> "SCOLLEGATO DA ANDROID — tocca Ricollega"
                                 },
@@ -961,6 +981,7 @@ fun SettingsScreen(
                             onCheckedChange = {
                                 directEnabled = it
                                 ScrobblerPrefs.setEnabled(context, it)
+                                SolcoMediaListenerService.refreshNotification(context)
                             },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = Color.White,
@@ -1017,6 +1038,61 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                     }
+
+                    // Silent live status notification & Foreground Service protection
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(SolcoColors.CardElevated)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                "Notifica live silenziosa (Sempre attivo)",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = SolcoColors.TextPrimary
+                            )
+                            Text(
+                                "Mostra \"✅ Registrato\" per ogni brano nella tendina e impedisce ad Android di chiudere Solco.",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                        Switch(
+                            checked = keepAliveNotif && hasPostNotifPerm,
+                            onCheckedChange = { on ->
+                                if (on && !hasPostNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    keepAliveNotif = on
+                                    ScrobblerPrefs.setKeepAliveNotificationEnabled(context, on)
+                                    SolcoMediaListenerService.refreshNotification(context)
+                                }
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = SolcoColors.AccentCyan
+                            )
+                        )
+                    }
+                    if (!hasPostNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = { postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "Consenti notifica silenziosa \"✅ Registrato\"",
+                                color = SolcoColors.AccentCyan,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
 
                     if (!ignoringBattery) {
                         OutlinedButton(

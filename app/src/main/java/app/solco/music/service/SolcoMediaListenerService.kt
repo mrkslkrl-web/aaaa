@@ -1,10 +1,16 @@
 package app.solco.music.service
 
+import android.Manifest
 import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSession
@@ -16,6 +22,10 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import app.solco.music.MainActivity
+import app.solco.music.R
 import app.solco.music.data.local.ChunkEntity
 import app.solco.music.data.local.NameEntity
 import app.solco.music.data.local.OutboxEntity
@@ -35,6 +45,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -73,6 +85,9 @@ object LocalScrobbleBus {
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
 
+    private val _isForegroundProtected = MutableStateFlow(false)
+    val isForegroundProtected: StateFlow<Boolean> = _isForegroundProtected.asStateFlow()
+
     private val _nowPlaying = MutableStateFlow<NowPlaying?>(null)
     val nowPlaying: StateFlow<NowPlaying?> = _nowPlaying.asStateFlow()
 
@@ -84,6 +99,10 @@ object LocalScrobbleBus {
 
     fun setConnected(connected: Boolean) {
         _isConnected.value = connected
+    }
+
+    fun setForegroundProtected(active: Boolean) {
+        _isForegroundProtected.value = active
     }
 
     fun publishNowPlaying(np: NowPlaying?, pkg: String?) {
@@ -99,6 +118,7 @@ object LocalScrobbleBus {
 object ScrobblerPrefs {
     private const val PREF_NAME = "solco_direct_scrobbler"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_KEEP_ALIVE_NOTIF = "keep_alive_notif"
     private const val KEY_SEEN_PKGS = "seen_pkgs"
     private const val KEY_DISABLED_PKGS = "disabled_pkgs"
     private const val KEY_ALLOWED_PKGS = "allowed_pkgs"
@@ -129,6 +149,12 @@ object ScrobblerPrefs {
         return enabled.contains(ctx.packageName)
     }
 
+    fun hasPostNotificationsPermission(ctx: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
     fun isIgnoringBatteryOptimizations(ctx: Context): Boolean {
         val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
         return pm.isIgnoringBatteryOptimizations(ctx.packageName)
@@ -140,7 +166,19 @@ object ScrobblerPrefs {
         prefs(ctx).edit().putBoolean(KEY_ENABLED, enabled).apply()
     }
 
-    fun recordScrobbleDiagnostics(ctx: Context, artist: String, track: String, pkg: String) {
+    fun isKeepAliveNotificationEnabled(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_KEEP_ALIVE_NOTIF, true)
+
+    fun setKeepAliveNotificationEnabled(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_KEEP_ALIVE_NOTIF, enabled).apply()
+    }
+
+    fun isKnownMusicApp(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return KNOWN_MUSIC_FRAGMENTS.any { lower.contains(it) }
+    }
+
+    fun recordScrobbleDiagnostics(ctx: Context, artist: String, track: String, pkg: String): Int {
         val p = prefs(ctx)
         val today = LocalDate.now().toString()
         val prevDay = p.getString(KEY_TODAY_DAY, "")
@@ -148,9 +186,10 @@ object ScrobblerPrefs {
         p.edit()
             .putString(KEY_TODAY_DAY, today)
             .putInt(KEY_TODAY_COUNT, count)
-            .putString(KEY_LAST_SCROBBLE_TEXT, "$track — $artist ($pkg)")
+            .putString(KEY_LAST_SCROBBLE_TEXT, "$track — $artist")
             .putLong(KEY_LAST_SCROBBLE_AT, System.currentTimeMillis())
             .apply()
+        return count
     }
 
     fun getTodayCount(ctx: Context): Int {
@@ -216,28 +255,215 @@ object ScrobblerPrefs {
 }
 
 /**
- * Rock-solid Android MediaSession + Notification listener service.
+ * Pure, deterministic session state machine for scrobbling (unit-tested independently of Android OS).
  *
- * Fixes all background reliability pitfalls:
- * 1. Uses SystemClock.elapsedRealtime() and NEVER cancels an active scrobble timer on player tick updates.
- * 2. Evaluates threshold immediately on EVERY playback/metadata/notification event (works even when screen is off in Doze!).
- * 3. Hooks BOTH MediaSessionManager.OnActiveSessionsChangedListener AND onNotificationPosted(EXTRA_MEDIA_SESSION).
- * 4. Exposes real connection state and auto-rebinds via requestRebind() + component toggle when Android drops the binder.
+ * Guarantees:
+ * - Paused/stopped callbacks from OTHER apps NEVER disturb the currently playing session.
+ * - Buffering on the same track pauses accumulation without losing progress or clearing session.
+ * - Track switches and pauses always flush accumulated time via monotonic elapsedRealtime().
+ * - Same track restarted from 0:00 after scrobbling starts a fresh play.
+ */
+internal class ScrobbleSessionTracker {
+    data class TrackSession(
+        val pkg: String,
+        val artist: String,
+        val track: String,
+        val album: String,
+        val durationMs: Long,
+        val artUri: String?,
+        val startedUts: Long,
+        var accumulatedPlayMs: Long = 0L,
+        var playResumedRealtimeMs: Long? = null,
+        var scrobbled: Boolean = false
+    ) {
+        fun key(): String = "${pkg.lowercase()}|${TextNormalizer.norm(artist)}|${TextNormalizer.norm(track)}"
+    }
+
+    data class UpdateResult(
+        val committedScrobble: ScrobbleNotificationEvent? = null,
+        val activeSession: TrackSession? = null,
+        val isPlayingNow: Boolean = false,
+        val clearNowPlaying: Boolean = false
+    )
+
+    var currentSession: TrackSession? = null
+        private set
+
+    fun thresholdFor(session: TrackSession): Long = when {
+        session.durationMs in 10_000L..60_000L -> (session.durationMs / 2L).coerceAtLeast(15_000L)
+        else -> 30_000L
+    }
+
+    fun remainingMs(session: TrackSession): Long =
+        (thresholdFor(session) - session.accumulatedPlayMs).coerceAtLeast(1_000L)
+
+    fun onMediaUpdate(
+        pkg: String,
+        artist: String,
+        track: String,
+        album: String,
+        durationMs: Long,
+        artUri: String?,
+        isPlaying: Boolean,
+        isBuffering: Boolean,
+        isPausedOrStopped: Boolean,
+        positionMs: Long,
+        nowRt: Long,
+        nowSec: Long
+    ): UpdateResult {
+        val prev = currentSession
+
+        // Blank metadata: only pause if it belongs to the currently active package
+        if (track.isBlank() || artist.isBlank()) {
+            if (!isPlaying && !isBuffering && prev != null && prev.pkg == pkg) {
+                flushAccumulated(prev, nowRt)
+                val committed = maybeCommit(prev)
+                return UpdateResult(committedScrobble = committed, activeSession = prev, isPlayingNow = false, clearNowPlaying = true)
+            }
+            return UpdateResult(activeSession = prev, isPlayingNow = prev?.playResumedRealtimeMs != null)
+        }
+
+        val newKey = "${pkg.lowercase()}|${TextNormalizer.norm(artist)}|${TextNormalizer.norm(track)}"
+
+        // Same track update
+        if (prev != null && prev.key() == newKey) {
+            if (prev.playResumedRealtimeMs != null) {
+                val delta = (nowRt - prev.playResumedRealtimeMs!!).coerceAtLeast(0L)
+                prev.accumulatedPlayMs += delta
+                prev.playResumedRealtimeMs = if (isPlaying) nowRt else null
+            } else if (isPlaying) {
+                prev.playResumedRealtimeMs = nowRt
+            }
+
+            val committed = maybeCommit(prev)
+
+            // Detect repeat (same track restarted near 0:00 after already scrobbled)
+            if (prev.scrobbled && isPlaying && positionMs in 0L..5_000L && prev.accumulatedPlayMs > 28_000L) {
+                val next = TrackSession(
+                    pkg = pkg, artist = artist.trim(), track = track.trim(), album = album.trim(),
+                    durationMs = durationMs, artUri = artUri, startedUts = nowSec,
+                    accumulatedPlayMs = 0L, playResumedRealtimeMs = nowRt, scrobbled = false
+                )
+                currentSession = next
+                return UpdateResult(committedScrobble = committed, activeSession = next, isPlayingNow = true)
+            }
+
+            if (isPlaying) {
+                return UpdateResult(committedScrobble = committed, activeSession = prev, isPlayingNow = true)
+            }
+            if (isBuffering) {
+                // Keep session & NowPlaying alive during transient network buffering
+                return UpdateResult(committedScrobble = committed, activeSession = prev, isPlayingNow = false)
+            }
+            if (isPausedOrStopped) {
+                return UpdateResult(committedScrobble = committed, activeSession = prev, isPlayingNow = false, clearNowPlaying = true)
+            }
+            return UpdateResult(committedScrobble = committed, activeSession = prev, isPlayingNow = false)
+        }
+
+        // CRITICAL FIX: A paused/stopped/buffering update from a DIFFERENT app must NEVER disturb prev!
+        if (!isPlaying && prev != null && prev.pkg != pkg) {
+            return UpdateResult(activeSession = prev, isPlayingNow = prev.playResumedRealtimeMs != null)
+        }
+
+        // Different track from same app, or another app started actually playing -> finalize prev
+        var committed: ScrobbleNotificationEvent? = null
+        if (prev != null) {
+            flushAccumulated(prev, nowRt)
+            committed = maybeCommit(prev)
+        }
+
+        if (isPlaying) {
+            val next = TrackSession(
+                pkg = pkg,
+                artist = artist.trim(),
+                track = track.trim(),
+                album = album.trim(),
+                durationMs = durationMs,
+                artUri = artUri,
+                startedUts = nowSec,
+                accumulatedPlayMs = 0L,
+                playResumedRealtimeMs = nowRt,
+                scrobbled = false
+            )
+            currentSession = next
+            return UpdateResult(committedScrobble = committed, activeSession = next, isPlayingNow = true)
+        }
+
+        if (prev?.pkg == pkg) {
+            currentSession = null
+            return UpdateResult(committedScrobble = committed, activeSession = null, isPlayingNow = false, clearNowPlaying = true)
+        }
+        return UpdateResult(committedScrobble = committed, activeSession = prev, isPlayingNow = prev?.playResumedRealtimeMs != null)
+    }
+
+    fun onTick(nowRt: Long): ScrobbleNotificationEvent? {
+        val cur = currentSession ?: return null
+        if (cur.scrobbled) return null
+        cur.playResumedRealtimeMs?.let { resumed ->
+            cur.accumulatedPlayMs += (nowRt - resumed).coerceAtLeast(0L)
+            cur.playResumedRealtimeMs = nowRt
+        }
+        return maybeCommit(cur)
+    }
+
+    fun onFinalizeAll(nowRt: Long): ScrobbleNotificationEvent? {
+        val cur = currentSession ?: return null
+        flushAccumulated(cur, nowRt)
+        return maybeCommit(cur)
+    }
+
+    private fun flushAccumulated(session: TrackSession, nowRt: Long) {
+        val resumedAt = session.playResumedRealtimeMs ?: return
+        val delta = (nowRt - resumedAt).coerceAtLeast(0L)
+        session.accumulatedPlayMs += delta
+        session.playResumedRealtimeMs = null
+    }
+
+    private fun maybeCommit(session: TrackSession): ScrobbleNotificationEvent? {
+        if (session.scrobbled) return null
+        if (session.accumulatedPlayMs < thresholdFor(session)) return null
+        session.scrobbled = true
+        return ScrobbleNotificationEvent(
+            uts = session.startedUts,
+            artist = session.artist,
+            track = session.track,
+            album = session.album,
+            packageName = session.pkg
+        )
+    }
+}
+
+/**
+ * Bulletproof Android MediaSession + Notification listener service (v2.5.0).
+ *
+ * Reliability stack:
+ * 1. Runs with silent Foreground Service protection (specialUse) + live "✅ Registrato" status notification.
+ * 2. Pure ScrobbleSessionTracker immune to multi-app interference & buffering glitches.
+ * 3. Non-resetting timer + 15s active-playback heartbeat (0% battery when paused) + event-driven fallback.
+ * 4. Hooks BOTH MediaSessionManager AND onNotificationPosted (including MediaStyle text fallback).
+ * 5. Serialized Mutex + application-lifetime persistScope so SQLite writes never race or get cancelled in onDestroy().
+ * 6. Auto-rebinds on boot, app update, app launch, and OS disconnect.
  */
 class SolcoMediaListenerService : NotificationListenerService() {
 
     companion object {
-        /**
-         * Forces Android to rebind the NotificationListenerService if permission is granted
-         * but Android disconnected it (e.g. overnight Doze kill or after an APK update).
-         */
+        private const val CHANNEL_ID = "solco_tracker_status"
+        private const val NOTIF_ID = 4401
+
+        // Process-wide scope & mutex so persistence is NEVER cancelled by Service.onDestroy() and never races
+        private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val persistMutex = Mutex()
+        private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        @Volatile
+        private var activeInstance: SolcoMediaListenerService? = null
+
         fun requestRebindIfNeeded(ctx: Context, forceToggle: Boolean = false) {
             if (!ScrobblerPrefs.hasNotificationListenerPermission(ctx)) return
             val cn = ComponentName(ctx.applicationContext, SolcoMediaListenerService::class.java)
             if (forceToggle || !LocalScrobbleBus.isConnected.value) {
-                runCatching {
-                    requestRebind(cn)
-                }
+                runCatching { requestRebind(cn) }
                 if (forceToggle) {
                     runCatching {
                         val pm = ctx.applicationContext.packageManager
@@ -255,42 +481,116 @@ class SolcoMediaListenerService : NotificationListenerService() {
                     }
                 }
             }
+            activeInstance?.refreshForegroundState()
+        }
+
+        fun refreshNotification(ctx: Context) {
+            val inst = activeInstance
+            if (inst != null) {
+                inst.refreshForegroundState()
+            } else if (!ScrobblerPrefs.isKeepAliveNotificationEnabled(ctx) || !ScrobblerPrefs.isEnabled(ctx)) {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIF_ID)
+                LocalScrobbleBus.setForegroundProtected(false)
+            }
+        }
+
+        internal suspend fun persistLocalScrobble(ctx: Context, ev: ScrobbleNotificationEvent) = persistMutex.withLock {
+            val db = SolcoDatabase.getInstance(ctx.applicationContext)
+            val dao = db.dao()
+            val nowMs = System.currentTimeMillis()
+
+            val nk = TextNormalizer.nameKey(ev.artist, ev.track, ev.album)
+            val nid = TextNormalizer.nameIdHash(nk)
+
+            val existingNames = dao.getAllNames().associateBy { it.id }
+            if (!existingNames.containsKey(nid)) {
+                val ne = NameEntity(
+                    id = nid,
+                    k = nk,
+                    artist = ev.artist,
+                    track = ev.track,
+                    album = ev.album,
+                    tid = null,
+                    st = "new",
+                    tries = 0,
+                    nt = 0L,
+                    u = nowMs
+                )
+                dao.upsertNames(listOf(ne))
+                val namePayload = buildJsonObject {
+                    put("id", nid); put("k", nk); put("artist", ev.artist); put("track", ev.track)
+                    put("album", ev.album); put("tid", JsonNull)
+                    put("st", "new"); put("tries", 0); put("nt", 0L)
+                }.toString()
+                dao.enqueueOutbox(OutboxEntity("names:$nid", "names", nid, namePayload, nowMs))
+            }
+
+            val ym = Instant.ofEpochSecond(ev.uts).atZone(ZoneId.of("UTC"))
+                .format(DateTimeFormatter.ofPattern("yyyy-MM"))
+            val chunkId = "loc:$ym"
+            val existingChunk = dao.getAllChunks().find { it.id == chunkId }
+            val existingArr = existingChunk?.dataJson?.let {
+                runCatching { json.parseToJsonElement(it).jsonArray }.getOrNull()
+            } ?: JsonArray(emptyList())
+
+            val pairs = mutableListOf<Pair<Long, String>>()
+            val seen = HashSet<String>()
+            for (el in existingArr) {
+                val row = el.jsonArray
+                val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                val id = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+                if (seen.add("$ts:$id")) pairs.add(ts to id)
+            }
+
+            val alreadyClose = pairs.any { it.second == nid && abs(it.first - ev.uts) <= 90L }
+            if (!alreadyClose && seen.add("${ev.uts}:$nid")) {
+                pairs.add(ev.uts to nid)
+                pairs.sortBy { it.first }
+                val dataStr = buildJsonArray {
+                    for ((ts, id) in pairs) {
+                        add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(id)) })
+                    }
+                }.toString()
+                val ce = ChunkEntity(chunkId, "loc", dataStr, pairs.size, nowMs)
+                dao.upsertChunks(listOf(ce))
+                val chunkPayload = buildJsonObject {
+                    put("id", chunkId); put("src", "loc"); put("data", dataStr); put("n", pairs.size)
+                }.toString()
+                dao.enqueueOutbox(OutboxEntity("chunks:$chunkId", "chunks", chunkId, chunkPayload, nowMs))
+            }
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private var mediaSessionManager: MediaSessionManager? = null
     private val activeCallbacks = LinkedHashMap<MediaController, MediaController.Callback>()
+    private val tracker = ScrobbleSessionTracker()
 
-    private data class TrackSession(
-        val pkg: String,
-        val artist: String,
-        val track: String,
-        val album: String,
-        val durationMs: Long,
-        val artUri: String?,
-        val startedUts: Long,
-        var accumulatedPlayMs: Long = 0L,
-        var playResumedRealtimeMs: Long? = null,
-        var scrobbled: Boolean = false
-    ) {
-        fun key(): String = "${pkg.lowercase()}|${TextNormalizer.norm(artist)}|${TextNormalizer.norm(track)}"
-    }
-
-    @Volatile
-    private var currentSession: TrackSession? = null
     private var timerJob: Job? = null
     private var timerKey: String? = null
+    private var heartbeatJob: Job? = null
+    private var isInForeground = false
 
     private val sessionsChangedListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         syncControllers(controllers.orEmpty())
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+        ensureNotificationChannel()
+        attachMediaSessionManager()
+        refreshForegroundState()
+    }
+
     override fun onListenerConnected() {
         super.onListenerConnected()
+        activeInstance = this
         LocalScrobbleBus.setConnected(true)
+        ensureNotificationChannel()
         attachMediaSessionManager()
+        refreshForegroundState()
     }
 
     override fun onListenerDisconnected() {
@@ -301,18 +601,13 @@ class SolcoMediaListenerService : NotificationListenerService() {
         }
     }
 
-    override fun onCreate() {
-        super.onCreate()
-        attachMediaSessionManager()
-    }
-
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
         LocalScrobbleBus.setConnected(false)
-        // Finalize any pending session that already passed threshold before OS tears down service
+        LocalScrobbleBus.setForegroundProtected(false)
         synchronized(this) {
-            currentSession?.let {
-                flushAccumulated(it, SystemClock.elapsedRealtime())
-                checkAndCommitScrobble(it)
+            tracker.onFinalizeAll(SystemClock.elapsedRealtime())?.let { ev ->
+                commitScrobbleEvent(ev)
             }
         }
         detachAll()
@@ -320,15 +615,12 @@ class SolcoMediaListenerService : NotificationListenerService() {
         super.onDestroy()
     }
 
-    /**
-     * Secondary trigger: whenever a media notification updates (e.g. Spotishit/Spotify changes song while screen is off),
-     * grab its MediaSession.Token directly so we NEVER miss a session even if OnActiveSessionsChanged didn't fire!
-     */
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
         val pkg = sbn.packageName.orEmpty()
         if (pkg.isBlank() || pkg == packageName) return
-        val extras = sbn.notification?.extras ?: return
+        val notif = sbn.notification ?: return
+        val extras = notif.extras ?: return
 
         @Suppress("DEPRECATION")
         val token: MediaSession.Token? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -350,8 +642,31 @@ class SolcoMediaListenerService : NotificationListenerService() {
                     }
                 }
             }
-            // Also make sure MediaSessionManager is attached
             if (mediaSessionManager == null) attachMediaSessionManager()
+            return
+        }
+
+        // Fallback for players that post MediaStyle / ongoing music notifications without EXTRA_MEDIA_SESSION
+        val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+        val isMediaStyle = template.contains("MediaStyle", ignoreCase = true)
+        val isOngoingMusic = (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0 &&
+            ScrobblerPrefs.isKnownMusicApp(pkg)
+        if (isMediaStyle || isOngoingMusic) {
+            // Only use notification text fallback if we don't already have a live MediaController for this package
+            synchronized(this) {
+                val hasControllerForPkg = activeCallbacks.keys.any { it.packageName == pkg }
+                if (hasControllerForPkg) {
+                    activeCallbacks.keys.filter { it.packageName == pkg }.forEach { handleControllerUpdate(it) }
+                    return
+                }
+            }
+            val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+            val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            val sub = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
+            if (title.isNotBlank() && text.isNotBlank()) {
+                val isOngoing = (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
+                handleFallbackNotificationTrack(pkg, title, text, sub, isOngoing)
+            }
         }
     }
 
@@ -366,9 +681,23 @@ class SolcoMediaListenerService : NotificationListenerService() {
         }
     }
 
+    private fun pollActiveControllers() {
+        runCatching {
+            val mgr = mediaSessionManager
+                ?: (getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager)
+                ?: return
+            mediaSessionManager = mgr
+            val cn = ComponentName(this, SolcoMediaListenerService::class.java)
+            val controllers = mgr.getActiveSessions(cn)
+            syncControllers(controllers)
+        }
+    }
+
     private fun detachAll() {
         timerJob?.cancel()
         timerKey = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         runCatching { mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener) }
         for ((ctrl, cb) in activeCallbacks) {
             runCatching { ctrl.unregisterCallback(cb) }
@@ -415,6 +744,27 @@ class SolcoMediaListenerService : NotificationListenerService() {
     }
 
     @Synchronized
+    private fun handleFallbackNotificationTrack(
+        pkg: String,
+        track: String,
+        artist: String,
+        album: String,
+        isPlaying: Boolean
+    ) {
+        ScrobblerPrefs.recordSeenPackage(this, pkg)
+        if (!ScrobblerPrefs.isEnabled(this) || !ScrobblerPrefs.isPackageAllowed(this, pkg)) return
+        val nowRt = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        val res = tracker.onMediaUpdate(
+            pkg = pkg, artist = artist, track = track, album = album,
+            durationMs = 0L, artUri = null,
+            isPlaying = isPlaying, isBuffering = false, isPausedOrStopped = !isPlaying,
+            positionMs = -1L, nowRt = nowRt, nowSec = nowWall / 1000L
+        )
+        applyTrackerResult(res, pkg, nowWall)
+    }
+
+    @Synchronized
     private fun handleControllerUpdate(ctrl: MediaController) {
         val pkg = ctrl.packageName.orEmpty()
         if (pkg.isBlank() || pkg == packageName) return
@@ -425,6 +775,13 @@ class SolcoMediaListenerService : NotificationListenerService() {
         val pb = ctrl.playbackState
         val stateCode = pb?.state ?: PlaybackState.STATE_NONE
         val isPlaying = stateCode == PlaybackState.STATE_PLAYING
+        val isBuffering = stateCode == PlaybackState.STATE_BUFFERING ||
+            stateCode == PlaybackState.STATE_CONNECTING ||
+            stateCode == PlaybackState.STATE_FAST_FORWARDING ||
+            stateCode == PlaybackState.STATE_REWINDING
+        val isPausedOrStopped = stateCode == PlaybackState.STATE_PAUSED ||
+            stateCode == PlaybackState.STATE_STOPPED ||
+            stateCode == PlaybackState.STATE_NONE
 
         val track = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
@@ -441,228 +798,226 @@ class SolcoMediaListenerService : NotificationListenerService() {
 
         val nowRt = SystemClock.elapsedRealtime()
         val nowWall = System.currentTimeMillis()
-        val nowSec = nowWall / 1000L
+        val res = tracker.onMediaUpdate(
+            pkg = pkg,
+            artist = artist,
+            track = track,
+            album = album,
+            durationMs = durMs,
+            artUri = artUri,
+            isPlaying = isPlaying,
+            isBuffering = isBuffering,
+            isPausedOrStopped = isPausedOrStopped,
+            positionMs = pb?.position ?: -1L,
+            nowRt = nowRt,
+            nowSec = nowWall / 1000L
+        )
+        applyTrackerResult(res, pkg, nowWall)
+    }
 
-        if (track.isBlank() || artist.isBlank()) {
-            if (!isPlaying && currentSession?.pkg == pkg) {
-                pauseCurrentSession(nowRt)
-            }
-            return
-        }
-
-        val newKey = "${pkg.lowercase()}|${TextNormalizer.norm(artist)}|${TextNormalizer.norm(track)}"
-        val prev = currentSession
-
-        if (prev != null && prev.key() == newKey) {
-            // Update accumulated play time on EVERY callback so timer never drifts & screen-off plays always count!
-            if (prev.playResumedRealtimeMs != null) {
-                val delta = (nowRt - prev.playResumedRealtimeMs!!).coerceAtLeast(0L)
-                prev.accumulatedPlayMs += delta
-                prev.playResumedRealtimeMs = if (isPlaying) nowRt else null
-            } else if (isPlaying) {
-                prev.playResumedRealtimeMs = nowRt
-            }
-
-            // Immediately commit scrobble if threshold is already reached (independent of coroutine delay!)
-            checkAndCommitScrobble(prev)
-
-            // Detect track repeat (same track restarted near 0:00 after already being scrobbled)
-            val posMs = pb?.position ?: -1L
-            if (prev.scrobbled && isPlaying && posMs in 0L..5_000L && prev.accumulatedPlayMs > 28_000L) {
-                currentSession = TrackSession(
-                    pkg = pkg, artist = artist.trim(), track = track.trim(), album = album.trim(),
-                    durationMs = durMs, artUri = artUri, startedUts = nowSec,
-                    accumulatedPlayMs = 0L, playResumedRealtimeMs = nowRt, scrobbled = false
-                )
-                ensureScrobbleTimer()
-                return
-            }
-
-            if (isPlaying) {
-                LocalScrobbleBus.publishNowPlaying(
-                    NowPlaying(prev.artist, prev.track, prev.album, prev.artUri, nowWall),
-                    pkg
-                )
-                if (!prev.scrobbled) ensureScrobbleTimer()
-            } else if (stateCode == PlaybackState.STATE_PAUSED || stateCode == PlaybackState.STATE_STOPPED) {
-                timerJob?.cancel()
-                timerKey = null
-                LocalScrobbleBus.publishNowPlaying(null, null)
-            }
-            return
-        }
-
-        // Different track started — finalize previous session (this catches plays even if Doze froze the timer!)
-        if (prev != null) {
-            flushAccumulated(prev, nowRt)
-            checkAndCommitScrobble(prev)
-        }
-
-        if (isPlaying) {
-            currentSession = TrackSession(
-                pkg = pkg,
-                artist = artist.trim(),
-                track = track.trim(),
-                album = album.trim(),
-                durationMs = durMs,
-                artUri = artUri,
-                startedUts = nowSec,
-                accumulatedPlayMs = 0L,
-                playResumedRealtimeMs = nowRt,
-                scrobbled = false
-            )
-            LocalScrobbleBus.publishNowPlaying(
-                NowPlaying(artist.trim(), track.trim(), album.trim(), artUri, nowWall),
-                pkg
-            )
-            ensureScrobbleTimer()
-        } else if (prev?.pkg == pkg) {
-            currentSession = null
+    private fun applyTrackerResult(res: ScrobbleSessionTracker.UpdateResult, pkg: String, nowWall: Long) {
+        res.committedScrobble?.let { ev ->
             timerJob?.cancel()
             timerKey = null
+            commitScrobbleEvent(ev)
+        }
+
+        val active = res.activeSession
+        if (res.isPlayingNow && active != null) {
+            LocalScrobbleBus.publishNowPlaying(
+                NowPlaying(active.artist, active.track, active.album, active.artUri, nowWall),
+                active.pkg
+            )
+            if (!active.scrobbled) ensureScrobbleTimer(active)
+            ensurePlaybackHeartbeat()
+            updateStatusNotification()
+        } else if (res.clearNowPlaying) {
+            timerJob?.cancel()
+            timerKey = null
+            heartbeatJob?.cancel()
+            heartbeatJob = null
             LocalScrobbleBus.publishNowPlaying(null, null)
+            updateStatusNotification()
+        } else if (res.committedScrobble != null) {
+            updateStatusNotification()
         }
     }
 
-    private fun pauseCurrentSession(nowRt: Long) {
-        val cur = currentSession ?: return
-        flushAccumulated(cur, nowRt)
-        checkAndCommitScrobble(cur)
-        timerJob?.cancel()
-        timerKey = null
-        LocalScrobbleBus.publishNowPlaying(null, null)
-    }
-
-    private fun flushAccumulated(session: TrackSession, nowRt: Long) {
-        val resumedAt = session.playResumedRealtimeMs ?: return
-        val delta = (nowRt - resumedAt).coerceAtLeast(0L)
-        session.accumulatedPlayMs += delta
-        session.playResumedRealtimeMs = null
-    }
-
-    private fun thresholdFor(session: TrackSession): Long {
-        return when {
-            session.durationMs in 10_000L..60_000L -> (session.durationMs / 2L).coerceAtLeast(15_000L)
-            else -> 30_000L
-        }
-    }
-
-    /**
-     * Starts a scrobble timer ONLY if one isn't already running for the current track!
-     * Fixes the critical bug where player seekbar ticks kept cancelling & resetting the 30s timer forever.
-     */
-    private fun ensureScrobbleTimer() {
-        val snap = currentSession ?: return
+    private fun ensureScrobbleTimer(snap: ScrobbleSessionTracker.TrackSession) {
         if (snap.scrobbled) return
         val key = snap.key()
         if (timerJob?.isActive == true && timerKey == key) return
 
         timerJob?.cancel()
         timerKey = key
-        val threshold = thresholdFor(snap)
-        val remaining = (threshold - snap.accumulatedPlayMs).coerceAtLeast(1_000L)
+        val remaining = tracker.remainingMs(snap)
         timerJob = scope.launch {
             delay(remaining)
             synchronized(this@SolcoMediaListenerService) {
-                val cur = currentSession ?: return@synchronized
+                val cur = tracker.currentSession ?: return@synchronized
                 if (cur.key() != key || cur.scrobbled) return@synchronized
-                val nowRt = SystemClock.elapsedRealtime()
-                cur.playResumedRealtimeMs?.let { resumed ->
-                    cur.accumulatedPlayMs += (nowRt - resumed).coerceAtLeast(0L)
-                    cur.playResumedRealtimeMs = nowRt
-                }
-                checkAndCommitScrobble(cur)
-                if (!cur.scrobbled && cur.playResumedRealtimeMs != null) {
+                val ev = tracker.onTick(SystemClock.elapsedRealtime())
+                if (ev != null) {
                     timerKey = null
-                    ensureScrobbleTimer()
+                    commitScrobbleEvent(ev)
+                    updateStatusNotification()
+                } else if (!cur.scrobbled && cur.playResumedRealtimeMs != null) {
+                    timerKey = null
+                    ensureScrobbleTimer(cur)
                 }
             }
         }
     }
 
-    private fun checkAndCommitScrobble(session: TrackSession) {
-        if (session.scrobbled) return
-        if (session.accumulatedPlayMs < thresholdFor(session)) return
-        session.scrobbled = true
-        timerJob?.cancel()
-        timerKey = null
-        val ev = ScrobbleNotificationEvent(
-            uts = session.startedUts,
-            artist = session.artist,
-            track = session.track,
-            album = session.album,
-            packageName = session.pkg
-        )
+    /**
+     * Lightweight 15-second heartbeat active ONLY while music is playing (0% battery when paused/idle).
+     * Polls MediaSessionManager directly so even if a player stops emitting callbacks, we still catch
+     * track progress and song transitions reliably.
+     */
+    private fun ensurePlaybackHeartbeat() {
+        if (heartbeatJob?.isActive == true) return
+        heartbeatJob = scope.launch {
+            while (true) {
+                delay(15_000L)
+                val shouldContinue = synchronized(this@SolcoMediaListenerService) {
+                    val cur = tracker.currentSession
+                    if (cur != null && cur.playResumedRealtimeMs != null && !cur.scrobbled) {
+                        tracker.onTick(SystemClock.elapsedRealtime())?.let { ev ->
+                            commitScrobbleEvent(ev)
+                            updateStatusNotification()
+                        }
+                    }
+                    cur != null && cur.playResumedRealtimeMs != null
+                }
+                pollActiveControllers()
+                if (!shouldContinue) break
+            }
+        }
+    }
+
+    private fun commitScrobbleEvent(ev: ScrobbleNotificationEvent) {
         ScrobblerPrefs.recordScrobbleDiagnostics(applicationContext, ev.artist, ev.track, ev.packageName)
-        scope.launch {
-            persistLocalScrobble(ev)
+        val appCtx = applicationContext
+        persistScope.launch {
+            runCatching { persistLocalScrobble(appCtx, ev) }
             LocalScrobbleBus.emitScrobble(ev)
         }
     }
 
-    private suspend fun persistLocalScrobble(ev: ScrobbleNotificationEvent) {
-        val db = SolcoDatabase.getInstance(applicationContext)
-        val dao = db.dao()
-        val nowMs = System.currentTimeMillis()
+    // ==================== SILENT FOREGROUND PROTECTION & LIVE STATUS NOTIFICATION ====================
 
-        val nk = TextNormalizer.nameKey(ev.artist, ev.track, ev.album)
-        val nid = TextNormalizer.nameIdHash(nk)
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Tracciamento ascolti Solco",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Notifica silenziosa che mantiene attivo il tracciamento e conferma i brani registrati"
+            setSound(null, null)
+            enableVibration(false)
+            enableLights(false)
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(channel)
+    }
 
-        val existingNames = dao.getAllNames().associateBy { it.id }
-        if (!existingNames.containsKey(nid)) {
-            val ne = NameEntity(
-                id = nid,
-                k = nk,
-                artist = ev.artist,
-                track = ev.track,
-                album = ev.album,
-                tid = null,
-                st = "new",
-                tries = 0,
-                nt = 0L,
-                u = nowMs
-            )
-            dao.upsertNames(listOf(ne))
-            val namePayload = buildJsonObject {
-                put("id", nid); put("k", nk); put("artist", ev.artist); put("track", ev.track)
-                put("album", ev.album); put("tid", JsonNull)
-                put("st", "new"); put("tries", 0); put("nt", 0L)
-            }.toString()
-            dao.enqueueOutbox(OutboxEntity("names:$nid", "names", nid, namePayload, nowMs))
+    private fun buildStatusNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val todayCount = ScrobblerPrefs.getTodayCount(this)
+        val cur = tracker.currentSession
+        val isPlaying = cur != null && cur.playResumedRealtimeMs != null
+
+        val (title, subtitle) = when {
+            cur != null && isPlaying && cur.scrobbled -> {
+                "✅ Registrato: ${cur.track} — ${cur.artist}" to "Salvato su Solco · Oggi: $todayCount ascolti"
+            }
+            cur != null && isPlaying -> {
+                "🎧 ${cur.track} — ${cur.artist}" to "In ascolto… · Oggi: $todayCount ascolti"
+            }
+            else -> {
+                val lastText = ScrobblerPrefs.getLastScrobbleInfo(this).first
+                val sub = if (lastText != null) "Ultimo: $lastText" else "Pronto a registrare i tuoi ascolti"
+                "Solco attivo · Oggi: $todayCount ascolti" to sub
+            }
         }
 
-        val ym = Instant.ofEpochSecond(ev.uts).atZone(ZoneId.of("UTC"))
-            .format(DateTimeFormatter.ofPattern("yyyy-MM"))
-        val chunkId = "loc:$ym"
-        val existingChunk = dao.getAllChunks().find { it.id == chunkId }
-        val existingArr = existingChunk?.dataJson?.let {
-            runCatching { json.parseToJsonElement(it).jsonArray }.getOrNull()
-        } ?: JsonArray(emptyList())
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_solco)
+            .setContentTitle(title)
+            .setContentText(subtitle)
+            .setOngoing(true)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setContentIntent(pi)
+            .build()
+    }
 
-        val pairs = mutableListOf<Pair<Long, String>>()
-        val seen = HashSet<String>()
-        for (el in existingArr) {
-            val row = el.jsonArray
-            val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
-            val id = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
-            if (seen.add("$ts:$id")) pairs.add(ts to id)
-        }
+    fun refreshForegroundState() {
+        val wantKeepAlive = ScrobblerPrefs.isEnabled(this) &&
+            ScrobblerPrefs.isKeepAliveNotificationEnabled(this)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
 
-        val alreadyClose = pairs.any { it.second == nid && abs(it.first - ev.uts) <= 90L }
-        if (!alreadyClose && seen.add("${ev.uts}:$nid")) {
-            pairs.add(ev.uts to nid)
-            pairs.sortBy { it.first }
-            val dataStr = buildJsonArray {
-                for ((ts, id) in pairs) {
-                    add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(id)) })
+        if (!wantKeepAlive) {
+            if (isInForeground) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(true)
+                    }
                 }
-            }.toString()
-            val ce = ChunkEntity(chunkId, "loc", dataStr, pairs.size, nowMs)
-            dao.upsertChunks(listOf(ce))
-            val chunkPayload = buildJsonObject {
-                put("id", chunkId); put("src", "loc"); put("data", dataStr); put("n", pairs.size)
-            }.toString()
-            dao.enqueueOutbox(OutboxEntity("chunks:$chunkId", "chunks", chunkId, chunkPayload, nowMs))
+                isInForeground = false
+            }
+            nm.cancel(NOTIF_ID)
+            LocalScrobbleBus.setForegroundProtected(false)
+            return
         }
+
+        ensureNotificationChannel()
+        val notif = buildStatusNotification()
+        val startedFg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+            true
+        }.getOrDefault(false)
+
+        if (startedFg) {
+            isInForeground = true
+            LocalScrobbleBus.setForegroundProtected(true)
+        } else {
+            // Fallback: post silent status notification if OS deferred FGS start until next foreground entry
+            isInForeground = false
+            LocalScrobbleBus.setForegroundProtected(false)
+            if (ScrobblerPrefs.hasPostNotificationsPermission(this)) {
+                runCatching { nm.notify(NOTIF_ID, notif) }
+            }
+        }
+    }
+
+    private fun updateStatusNotification() {
+        if (!ScrobblerPrefs.isEnabled(this) || !ScrobblerPrefs.isKeepAliveNotificationEnabled(this)) return
+        if (!isInForeground) {
+            refreshForegroundState()
+            return
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { nm.notify(NOTIF_ID, buildStatusNotification()) }
     }
 }
