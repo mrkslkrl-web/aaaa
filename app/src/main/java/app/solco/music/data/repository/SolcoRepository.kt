@@ -94,7 +94,8 @@ data class SolcoUiSnapshot(
     val notes: Map<String, NoteRecord> = emptyMap(),
     val kv: Map<String, KvRecord> = emptyMap(),
     val releases: List<ReleaseItem> = emptyList(),
-    val releaseScan: ReleaseScanState = ReleaseScanState()
+    val releaseScan: ReleaseScanState = ReleaseScanState(),
+    val localNowPlaying: NowPlaying? = null
 ) {
     private val json get() = SolcoRepository.json
 
@@ -107,7 +108,8 @@ data class SolcoUiSnapshot(
             ?: SpotifyConfig()
 
     val nowPlaying: NowPlaying?
-        get() = kv["lfm.now"]?.vJson?.let { runCatching { json.decodeFromString<NowPlaying>(it) }.getOrNull() }
+        get() = localNowPlaying
+            ?: kv["lfm.now"]?.vJson?.let { runCatching { json.decodeFromString<NowPlaying>(it) }.getOrNull() }
 
     val lastFmProfile: LastFmProfile?
         get() = kv["lfm.profile"]?.vJson?.let { runCatching { json.decodeFromString<LastFmProfile>(it) }.getOrNull() }
@@ -304,12 +306,19 @@ class SolcoRepository(
 
     /**
      * Lightweight automatic refresh of Last.fm (Now Playing + newest recent scrobbles)
-     * plus instant matcher for any brand-new tracks. Safe to call on resume and every 45s.
+     * plus local direct MediaSession scrobbles & instant matcher for any brand-new tracks.
      */
     suspend fun syncLastFmQuick() = withContext(Dispatchers.IO) {
-        if (firebase.currentSession() == null || _state.value.phase != "ready") return@withContext
+        if (_state.value.phase != "ready") return@withContext
+        // Always pick up any direct scrobbles recorded while app was in background!
+        ingestLocalScrobblesFromDb(runMatcher = false, flushCloud = true)
+
+        if (firebase.currentSession() == null) return@withContext
         val lfmCfg = _state.value.lastFmConfig
-        if (lfmCfg.user.isBlank() || lfmCfg.key.isBlank()) return@withContext
+        if (lfmCfg.user.isBlank() || lfmCfg.key.isBlank()) {
+            if (_state.value.model.unresolved.isNotEmpty()) runSmartMatcher(maxItems = 25)
+            return@withContext
+        }
         if (syncMutex.isLocked) return@withContext
 
         var hasNewUnresolved = false
@@ -323,8 +332,50 @@ class SolcoRepository(
                 // Silent background poll; manual sync surfaces errors
             }
         }
-        if (hasNewUnresolved) {
+        if (hasNewUnresolved || _state.value.model.unresolved.isNotEmpty()) {
             runSmartMatcher(maxItems = 25)
+        }
+    }
+
+    fun updateLocalNowPlaying(np: NowPlaying?) {
+        _state.update { it.copy(localNowPlaying = np) }
+    }
+
+    /**
+     * Reloads any newly recorded direct MediaSession scrobbles from Room into memory,
+     * rebuilds stats/Home immediately, runs smart matcher, and flushes outbox to Firestore.
+     */
+    suspend fun ingestLocalScrobblesFromDb(
+        runMatcher: Boolean = true,
+        flushCloud: Boolean = true
+    ) = withContext(Dispatchers.IO) {
+        if (_state.value.phase != "ready") return@withContext
+        var changed = false
+        for (ne in dao.getAllNames()) {
+            val cur = namesMap[ne.id]
+            if (cur == null || ne.u > cur.u) {
+                namesMap[ne.id] = ne.toRecord()
+                changed = true
+            }
+        }
+        for (ce in dao.getAllChunks()) {
+            if (ce.src == "loc" || ce.id.startsWith("loc:")) {
+                val cur = chunksMap[ce.id]
+                if (cur == null || ce.u > cur.u || ce.n != cur.n) {
+                    chunksMap[ce.id] = ce.toRecord()
+                    changed = true
+                }
+            }
+        }
+        if (changed) {
+            rebuildModel()
+            _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
+        }
+        if (runMatcher && changed) {
+            runSmartMatcher(maxItems = 15)
+        }
+        if (flushCloud && firebase.currentSession() != null) {
+            runCatching { flushOutbox() }
         }
     }
 

@@ -1,5 +1,7 @@
 package app.solco.music.ui.screens
 
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.EmojiEvents
+import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -59,9 +62,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,12 +79,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.solco.music.data.model.GoalRule
 import app.solco.music.data.model.UnresolvedEntry
 import app.solco.music.data.model.UwuTournament
@@ -87,6 +97,7 @@ import app.solco.music.data.repository.ImportSummary
 import app.solco.music.data.repository.SolcoUiSnapshot
 import app.solco.music.domain.ModelEngine
 import app.solco.music.domain.TextNormalizer
+import app.solco.music.service.ScrobblerPrefs
 import app.solco.music.ui.SolcoViewModel
 import app.solco.music.ui.components.CoverArt
 import app.solco.music.ui.components.EmptyPlaceholder
@@ -865,6 +876,24 @@ fun SettingsScreen(
     var trackPer by remember(goals) { mutableStateOf(goals.track.per.toString()) }
     val paused = goals.pauses.any { it.to == null }
 
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasNotifPerm by remember { mutableStateOf(ScrobblerPrefs.hasNotificationListenerPermission(context)) }
+    var directEnabled by remember { mutableStateOf(ScrobblerPrefs.isEnabled(context)) }
+    var detectedApps by remember { mutableStateOf(ScrobblerPrefs.getDetectedApps(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, ev ->
+            if (ev == Lifecycle.Event.ON_RESUME) {
+                hasNotifPerm = ScrobblerPrefs.hasNotificationListenerPermission(context)
+                directEnabled = ScrobblerPrefs.isEnabled(context)
+                detectedApps = ScrobblerPrefs.getDetectedApps(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().statusBarsPadding(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
@@ -874,6 +903,114 @@ fun SettingsScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro") }
                 Text("Impostazioni", style = MaterialTheme.typography.headlineMedium)
+            }
+        }
+
+        // Direct Android MediaSession Scrobbler (Spotishit / Spotify / YouTube Music / any player!)
+        item {
+            val active = hasNotifPerm && directEnabled
+            GlassCard(
+                glowBorder = true,
+                accentColor = if (active) SolcoColors.AccentMint else SolcoColors.AccentAmber
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(
+                            Icons.Rounded.Equalizer,
+                            contentDescription = null,
+                            tint = if (active) SolcoColors.AccentMint else SolcoColors.AccentAmber
+                        )
+                        Column {
+                            Text("Tracciamento diretto", style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                text = if (active) "ATTIVO · Registra Spotishit, Spotify e ogni player"
+                                else if (!hasNotifPerm) "PERMESSO NECESSARIO"
+                                else "DISATTIVATO",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = if (active) SolcoColors.AccentMint else SolcoColors.AccentAmber
+                            )
+                        }
+                    }
+                    if (hasNotifPerm) {
+                        Switch(
+                            checked = directEnabled,
+                            onCheckedChange = {
+                                directEnabled = it
+                                ScrobblerPrefs.setEnabled(context, it)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = SolcoColors.AccentMint
+                            )
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Rileva automaticamente ciò che ascolti sul telefono da Spotishit, Spotify o qualsiasi app musicale e lo salva in Solco in tempo reale (deduplicato automaticamente se usi anche Last.fm).",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Spacer(Modifier.height(10.dp))
+                if (!hasNotifPerm) {
+                    Button(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentMint)
+                    ) {
+                        Text(
+                            "Attiva \"Accesso alle notifiche\" per Solco",
+                            color = Color(0xFF06060B),
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                } else {
+                    if (detectedApps.isNotEmpty()) {
+                        Text(
+                            "App musicali rilevate sul telefono:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SolcoColors.AccentCyan
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        detectedApps.forEach { app ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(app.label, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(app.packageName, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Switch(
+                                    checked = app.enabled,
+                                    onCheckedChange = { on ->
+                                        ScrobblerPrefs.setPackageAllowed(context, app.packageName, on)
+                                        detectedApps = ScrobblerPrefs.getDetectedApps(context)
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = Color.White,
+                                        checkedTrackColor = SolcoColors.AccentViolet
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            "Premi play su Spotishit o sul tuo player: l'app apparirà qui subito e gli ascolti (>30s) verranno registrati in automatico!",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SolcoColors.AccentCyan
+                        )
+                    }
+                }
             }
         }
 

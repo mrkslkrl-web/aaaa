@@ -13,6 +13,7 @@ import app.solco.music.data.remote.MatchedTrackResult
 import app.solco.music.data.repository.ImportSummary
 import app.solco.music.data.repository.SolcoRepository
 import app.solco.music.data.repository.SolcoUiSnapshot
+import app.solco.music.service.LocalScrobbleBus
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +31,16 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch {
             repo.boot()
+        }
+        viewModelScope.launch {
+            LocalScrobbleBus.nowPlaying.collect { np ->
+                repo.updateLocalNowPlaying(np)
+            }
+        }
+        viewModelScope.launch {
+            LocalScrobbleBus.scrobbles.collect {
+                repo.ingestLocalScrobblesFromDb(runMatcher = true, flushCloud = true)
+            }
         }
     }
 

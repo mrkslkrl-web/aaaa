@@ -324,6 +324,10 @@ fun HomeScreen(
     }
 
     var showAllRecent by remember { mutableStateOf(false) }
+    val homeCtx = androidx.compose.ui.platform.LocalContext.current
+    val hasDirectPerm = remember(state.lastSyncMs) {
+        app.solco.music.service.ScrobblerPrefs.hasNotificationListenerPermission(homeCtx)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -511,11 +515,21 @@ fun HomeScreen(
         }
 
         // Notices if needed
+        if (!hasDirectPerm) {
+            item {
+                ActionNoticeBanner(
+                    icon = Icons.Rounded.Equalizer,
+                    text = "Attiva tracciamento diretto per contare anche Spotishit e ogni app musicale",
+                    tint = SolcoColors.AccentMint,
+                    onClick = { onNavigate("settings") }
+                )
+            }
+        }
         if (state.lastFmConfig.user.isBlank() || state.lastFmConfig.key.isBlank()) {
             item {
                 ActionNoticeBanner(
                     icon = Icons.Rounded.Settings,
-                    text = "Collega Last.fm per aggiornare automaticamente gli ascolti",
+                    text = "Collega Last.fm (facoltativo) per sincronizzare anche altri dispositivi",
                     tint = SolcoColors.AccentAmber,
                     onClick = { onNavigate("settings") }
                 )

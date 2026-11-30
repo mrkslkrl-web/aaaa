@@ -364,11 +364,16 @@ object ModelEngine {
             }
         }
 
-        // 5. Parse play chunks (Spotify + Last.fm) & unresolved names
+        // 5. Parse play chunks (Spotify + Last.fm + Direct Android MediaSession 'loc') & unresolved names
         val spChunks = mutableListOf<ChunkRecord>()
         val lfmChunks = mutableListOf<ChunkRecord>()
+        val locChunks = mutableListOf<ChunkRecord>()
         for (c in raw.chunks.values) {
-            if (c.src == "sp") spChunks.add(c) else lfmChunks.add(c)
+            when {
+                c.src == "sp" -> spChunks.add(c)
+                c.src == "loc" || c.id.startsWith("loc:") -> locChunks.add(c)
+                else -> lfmChunks.add(c)
+            }
         }
 
         var spCutoff = 0L
@@ -450,6 +455,40 @@ object ModelEngine {
                     }
                     plays.add(PlayEvent(ts, tid, 0L, nid, true))
                     lfmCount++
+                }
+            }
+        }
+
+        // Index existing plays by trackId & nameId to deduplicate direct 'loc:' scrobbles within +/-120s
+        if (locChunks.isNotEmpty()) {
+            val byTid = HashMap<String, MutableList<Long>>()
+            val byNid = HashMap<String, MutableList<Long>>()
+            for (p in plays) {
+                byTid.getOrPut(p.trackId) { mutableListOf() }.add(p.ts)
+                p.nameId?.let { byNid.getOrPut(it) { mutableListOf() }.add(p.ts) }
+            }
+            for (chunk in locChunks) {
+                runCatching {
+                    val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
+                    for (el in arr) {
+                        val row = el.jsonArray
+                        val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                        val nid = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+                        val (ignored, tid) = resolveName(nid)
+                        if (ignored) continue
+                        val dupByNid = byNid[nid]?.any { abs(it - ts) <= 120L } == true
+                        if (dupByNid) continue
+                        if (tid == null) {
+                            addUnresolved(nid, ts)
+                            continue
+                        }
+                        val dupByTid = byTid[tid]?.any { abs(it - ts) <= 120L } == true
+                        if (dupByTid) continue
+                        plays.add(PlayEvent(ts, tid, 0L, nid, true))
+                        byTid.getOrPut(tid) { mutableListOf() }.add(ts)
+                        byNid.getOrPut(nid) { mutableListOf() }.add(ts)
+                        lfmCount++
+                    }
                 }
             }
         }

@@ -208,4 +208,29 @@ class SolcoCoreEnginesTest {
         assertEquals(1, stats.artist.size)
         assertEquals("Måneskin", model.artists[stats.artist.keys.first()]?.name)
     }
+
+    @Test
+    fun directLocalScrobbles_countedAndDeduplicatedAgainstLastFm() {
+        val artId = "1234567890123456789012"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(artId to ArtistRecord(artId, "Geolier", null, "ok")),
+            tracks = mapOf(
+                "t1" to TrackRecord("t1", "I P' ME, TU P' TE", null, 190_000L, null, """[["$artId","Geolier"]]""", null, "ok")
+            ),
+            names = mapOf(
+                "n1" to NameRecord("n1", "k1", "Geolier", "I P' ME, TU P' TE", "", "t1", "ok")
+            ),
+            chunks = mapOf(
+                // 1 play from Last.fm at t=1000
+                "lfm:2026-11" to ChunkRecord("lfm:2026-11", "lfm", """[[1700001000,"n1"]]""", 1),
+                // Direct local scrobble at t=1030 (duplicate within 120s -> ignored!) + new play at t=2000 (counted!)
+                "loc:2026-11" to ChunkRecord("loc:2026-11", "loc", """[[1700001030,"n1"],[1700002000,"n1"]]""", 2)
+            )
+        )
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+
+        assertEquals(2, stats.totalPlays)
+        assertEquals(2, stats.artist[artId]?.plays)
+    }
 }
