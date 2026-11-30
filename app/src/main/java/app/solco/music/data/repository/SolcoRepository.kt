@@ -1468,10 +1468,21 @@ class SolcoRepository(
     suspend fun importSpotifyFiles(uris: List<Uri>): ImportSummary = withContext(Dispatchers.IO) {
         val jsonTexts = mutableListOf<Pair<String, String>>()
         for (uri in uris) {
-            val name = uri.lastPathSegment.orEmpty()
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                if (name.endsWith(".zip", ignoreCase = true)) {
-                    ZipInputStream(stream).use { zis ->
+            val displayName = runCatching {
+                context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull() ?: uri.lastPathSegment.orEmpty()
+
+            context.contentResolver.openInputStream(uri)?.use { rawStream ->
+                val bis = java.io.BufferedInputStream(rawStream)
+                bis.mark(4)
+                val b0 = bis.read()
+                val b1 = bis.read()
+                bis.reset()
+                val isZip = (b0 == 0x50 && b1 == 0x4B) || displayName.endsWith(".zip", ignoreCase = true)
+                if (isZip) {
+                    ZipInputStream(bis).use { zis ->
                         var entry = zis.nextEntry
                         while (entry != null) {
                             val en = entry.name.substringAfterLast('/')
@@ -1484,7 +1495,7 @@ class SolcoRepository(
                         }
                     }
                 } else {
-                    jsonTexts.add(name to stream.bufferedReader().readText())
+                    jsonTexts.add(displayName to bis.bufferedReader().readText())
                 }
             }
         }
@@ -1493,40 +1504,55 @@ class SolcoRepository(
         var shortCnt = 0
         var podcastCnt = 0
         var kept = 0
+        val nowMs = System.currentTimeMillis()
         val newNames = mutableListOf<NameEntity>()
-        val byMonth = LinkedHashMap<String, MutableList<Triple<Long, Long, String>>>()
+        val newTrackHints = LinkedHashMap<String, TrackEntity>()
+        val importedRows = mutableListOf<Triple<Long, Long, String>>()
 
         for ((_, text) in jsonTexts) {
             val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: continue
             for (el in arr) {
                 val o = el as? JsonObject ?: continue
                 total++
-                // Extended Streaming History format
+                // Extended Streaming History format (`Streaming_History_Audio_*.json`)
                 if (o.containsKey("ts") && o.containsKey("ms_played")) {
-                    if (o["episode_name"]?.jsonPrimitive?.contentOrNull != null && o["master_metadata_track_name"]?.jsonPrimitive?.contentOrNull == null) {
+                    val trName = o["master_metadata_track_name"]?.jsonPrimitive?.contentOrNull
+                    if (trName.isNullOrBlank()) {
                         podcastCnt++; continue
                     }
                     val ms = o["ms_played"]?.jsonPrimitive?.longOrNull ?: 0L
                     if (ms < ModelEngine.MIN_PLAY_MS) { shortCnt++; continue }
                     val tsIso = o["ts"]?.jsonPrimitive?.contentOrNull ?: continue
                     val tsSec = runCatching { Instant.parse(tsIso).epochSecond }.getOrNull() ?: continue
+                    val arName = o["master_metadata_album_artist_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val alName = o["master_metadata_album_album_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     val uriStr = o["spotify_track_uri"]?.jsonPrimitive?.contentOrNull
                     val tid = TextNormalizer.extractSpotifyId(uriStr, "track")
-                    val ref = if (tid != null) tid else {
-                        val tr = o["master_metadata_track_name"]?.jsonPrimitive?.contentOrNull ?: continue
-                        val ar = o["master_metadata_album_artist_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val al = o["master_metadata_album_album_name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        val nk = TextNormalizer.nameKey(ar, tr, al)
+                    val ref = if (tid != null) {
+                        // Seed rich metadata hint right away so newly imported tracks NEVER show "?"
+                        if (!tracksMap.containsKey(tid) && !newTrackHints.containsKey(tid)) {
+                            val hintJson = buildJsonObject {
+                                if (arName.isNotBlank()) put("an", arName)
+                                if (alName.isNotBlank()) put("al", alName)
+                            }.toString()
+                            val te = TrackEntity(
+                                id = tid, name = trName, album = null, dur = 0L, isrc = null,
+                                artistsJson = "[]", hintJson = hintJson, st = "stub", disc = 1, num = 0, tries = 0, u = nowMs
+                            )
+                            newTrackHints[tid] = te
+                        }
+                        tid
+                    } else {
+                        val nk = TextNormalizer.nameKey(arName, trName, alName)
                         val nid = TextNormalizer.nameIdHash(nk)
                         if (!namesMap.containsKey(nid)) {
-                            val ne = NameEntity(nid, nk, ar, tr, al, null, "new", 0, 0L, System.currentTimeMillis())
+                            val ne = NameEntity(nid, nk, arName, trName, alName, null, "new", 0, 0L, nowMs)
                             namesMap[nid] = ne.toRecord()
                             newNames.add(ne)
                         }
                         "#$nid"
                     }
-                    val ym = Instant.ofEpochSecond(tsSec).atZone(ZoneId.of("UTC")).format(DateTimeFormatter.ofPattern("yyyy-MM"))
-                    byMonth.getOrPut(ym) { mutableListOf() }.add(Triple(tsSec, ms, ref))
+                    importedRows.add(Triple(tsSec, ms, ref))
                     kept++
                 } else if (o.containsKey("endTime") && o.containsKey("msPlayed")) {
                     // Account data StreamingHistory format
@@ -1541,43 +1567,116 @@ class SolcoRepository(
                     val nk = TextNormalizer.nameKey(ar, tr, "")
                     val nid = TextNormalizer.nameIdHash(nk)
                     if (!namesMap.containsKey(nid)) {
-                        val ne = NameEntity(nid, nk, ar, tr, "", null, "new", 0, 0L, System.currentTimeMillis())
+                        val ne = NameEntity(nid, nk, ar, tr, "", null, "new", 0, 0L, nowMs)
                         namesMap[nid] = ne.toRecord()
                         newNames.add(ne)
                     }
-                    val ym = Instant.ofEpochSecond(tsSec).atZone(ZoneId.of("UTC")).format(DateTimeFormatter.ofPattern("yyyy-MM"))
-                    byMonth.getOrPut(ym) { mutableListOf() }.add(Triple(tsSec, ms, "#$nid"))
+                    importedRows.add(Triple(tsSec, ms, "#$nid"))
                     kept++
                 }
             }
         }
 
-        if (newNames.isNotEmpty()) dao.upsertNames(newNames)
+        if (newNames.isNotEmpty()) {
+            dao.upsertNames(newNames)
+            runCatching {
+                firebase.batchSetDocuments("names", newNames.map { ne ->
+                    ne.id to mapOf(
+                        "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
+                        "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
+                    )
+                })
+            }
+        }
+        if (newTrackHints.isNotEmpty()) {
+            val trackList = newTrackHints.values.toList()
+            trackList.forEach { tracksMap[it.id] = it.toRecord() }
+            dao.upsertTracks(trackList)
+            runCatching {
+                firebase.batchSetDocuments("tracks", trackList.map { te ->
+                    te.id to mapOf(
+                        "id" to te.id, "name" to te.name, "album" to null, "dur" to 0L, "isrc" to null,
+                        "artists" to "[]", "hint" to te.hintJson, "st" to "stub", "disc" to 1, "num" to 0, "tries" to 0
+                    )
+                })
+            }
+        }
 
-        for ((ym, entries) in byMonth) {
-            val chunkId = "sp:$ym"
-            val existingArr = chunksMap[chunkId]?.dataJson?.let {
-                runCatching { json.parseToJsonElement(it).jsonArray }.getOrNull()
-            } ?: JsonArray(emptyList())
-            val seen = HashSet<String>()
-            val merged = mutableListOf<Triple<Long, Long, String>>()
-            for (el in existingArr) {
+        // Gather all existing Spotify rows so Extended Streaming History cleanly replaces overlapping basic `#nid` rows
+        // (matching original Solco behavior — prevents double counting & double hours when upgrading from basic to extended!)
+        val existingSpRows = mutableListOf<Triple<Long, Long, String>>()
+        for (c in chunksMap.values) {
+            if (c.src != "sp") continue
+            val arr = runCatching { json.parseToJsonElement(c.dataJson).jsonArray }.getOrNull() ?: continue
+            for (el in arr) {
                 val r = el.jsonArray
                 val ts = r.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                 val ms = r.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
                 val ref = r.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
-                if (seen.add("$ts:$ref")) merged.add(Triple(ts, ms, ref))
+                existingSpRows.add(Triple(ts, ms, ref))
             }
-            for (e in entries) {
-                if (seen.add("${e.first}:${e.third}")) merged.add(e)
+        }
+
+        fun extRange(rows: List<Triple<Long, Long, String>>): Pair<Long, Long>? {
+            var lo = Long.MAX_VALUE; var hi = Long.MIN_VALUE
+            for (r in rows) {
+                if (!r.third.startsWith("#")) {
+                    if (r.first < lo) lo = r.first
+                    if (r.first > hi) hi = r.first
+                }
             }
+            return if (lo <= hi) lo to hi else null
+        }
+
+        val newExtRange = extRange(importedRows)
+        val oldExtRange = extRange(existingSpRows)
+        fun inRange(ts: Long, range: Pair<Long, Long>?) = range != null && ts in range.first..range.second
+
+        val byMonth = LinkedHashMap<String, MutableList<Triple<Long, Long, String>>>()
+        val dedupKeys = HashSet<String>()
+        val touchedMonths = HashSet<String>()
+
+        fun addRow(row: Triple<Long, Long, String>) {
+            val key = "${row.first}|${row.second}|${row.third}"
+            if (!dedupKeys.add(key)) return
+            val ym = Instant.ofEpochSecond(row.first).atZone(ZoneId.of("UTC"))
+                .format(DateTimeFormatter.ofPattern("yyyy-MM"))
+            byMonth.getOrPut(ym) { mutableListOf() }.add(row)
+        }
+
+        for (r in existingSpRows) {
+            val isExt = !r.third.startsWith("#")
+            if (isExt || !inRange(r.first, newExtRange)) {
+                addRow(r)
+            } else {
+                // Month had a basic row superseded by extended history -> mark for rewrite
+                touchedMonths.add(
+                    Instant.ofEpochSecond(r.first).atZone(ZoneId.of("UTC"))
+                        .format(DateTimeFormatter.ofPattern("yyyy-MM"))
+                )
+            }
+        }
+        for (r in importedRows) {
+            val isExt = !r.third.startsWith("#")
+            if (isExt || !inRange(r.first, oldExtRange)) {
+                addRow(r)
+                touchedMonths.add(
+                    Instant.ofEpochSecond(r.first).atZone(ZoneId.of("UTC"))
+                        .format(DateTimeFormatter.ofPattern("yyyy-MM"))
+                )
+            }
+        }
+
+        for (ym in touchedMonths) {
+            val merged = byMonth[ym] ?: mutableListOf()
             merged.sortBy { it.first }
+            val chunkId = "sp:$ym"
             val dataStr = buildJsonArray {
                 for ((ts, ms, ref) in merged) {
                     add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(ms)); add(JsonPrimitive(ref)) })
                 }
             }.toString()
-            val ce = ChunkEntity(chunkId, "sp", dataStr, merged.size, System.currentTimeMillis())
+            val ce = ChunkEntity(chunkId, "sp", dataStr, merged.size, nowMs)
             chunksMap[chunkId] = ce.toRecord()
             dao.upsertChunks(listOf(ce))
             writeAndSync("chunks", chunkId, mapOf("id" to chunkId, "src" to "sp", "data" to dataStr, "n" to merged.size))

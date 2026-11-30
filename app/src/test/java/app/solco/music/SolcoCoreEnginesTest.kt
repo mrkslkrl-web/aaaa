@@ -233,4 +233,44 @@ class SolcoCoreEnginesTest {
         assertEquals(2, stats.totalPlays)
         assertEquals(2, stats.artist[artId]?.plays)
     }
+
+    @Test
+    fun spotifyReimport_deduplicatesLocAcrossDifferentTrackVersionsAndKeepsExactSpotifyHours() {
+        val spArtId = "1234567890123456789012"
+        val dzArtId = "dz:555"
+        val spTrackId = "aaaaaaaaaaaaaaaaaaaaaa"
+        val dzTrackId = "dz:999888"
+
+        val raw = RawStoreSnapshot(
+            artists = mapOf(
+                spArtId to ArtistRecord(spArtId, "Lazza", null, "ok"),
+                dzArtId to ArtistRecord(dzArtId, "Lazza", null, "ok")
+            ),
+            tracks = mapOf(
+                spTrackId to TrackRecord(spTrackId, "Cenere", "al1", 208_000L, "IT123", """[["$spArtId","Lazza"]]""", null, "ok"),
+                dzTrackId to TrackRecord(dzTrackId, "Cenere", "dz:al2", 208_000L, "IT123", """[["$dzArtId","Lazza"]]""", null, "ok")
+            ),
+            names = mapOf(
+                "n_cenere" to NameRecord("n_cenere", "k1", "Lazza", "Cenere", "", dzTrackId, "ok"),
+                "n_extra" to NameRecord("n_extra", "k2", "Lazza", "Cenere", "", dzTrackId, "ok")
+            ),
+            chunks = mapOf(
+                // Spotify ZIP has play ending at t=1700001208 with exact 180_000ms played -> playTs = 1700001028
+                // Plus a duplicate identical row in another chunk to test exact sp dedup
+                "sp:2026-11" to ChunkRecord("sp:2026-11", "sp", """[[1700001208,180000,"$spTrackId"],[1700001208,180000,"$spTrackId"]]""", 2),
+                // Direct scrobbler recorded the SAME listen on Spotishit at start t=1700001000 (resolved to Deezer dzTrackId!)
+                // PLUS an earlier play at t=1700000100 that Spotify ZIP missed (should be KEPT!)
+                "loc:2026-11" to ChunkRecord("loc:2026-11", "loc", """[[1700000100,"n_extra"],[1700001000,"n_cenere"]]""", 2)
+            )
+        )
+
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+
+        // 1 play from Spotify ZIP (exact 180_000ms) + 1 earlier loc play missing from ZIP (track dur 208_000ms) = 2 plays total!
+        // The overlapping loc play at t=1700001000 (even though it had dzTrackId!) MUST be deduplicated!
+        assertEquals(2, stats.totalPlays)
+        assertEquals(180_000L + 208_000L, stats.totalMs)
+        assertEquals(2, stats.artist[spArtId]?.plays)
+    }
 }

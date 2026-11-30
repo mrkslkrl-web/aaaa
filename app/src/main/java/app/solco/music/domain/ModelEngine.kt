@@ -420,8 +420,10 @@ object ModelEngine {
         var spCount = 0
         var lfmCount = 0
 
+        val spSeenKeys = HashSet<String>()
         for ((ts, ms, ref) in spRawRows) {
             if (ms < MIN_PLAY_MS) continue
+            if (!spSeenKeys.add("$ts|$ms|$ref")) continue
             val playTs = ts - (ms / 1000.0).roundToLong()
             if (ref.startsWith("#")) {
                 val nid = ref.substring(1)
@@ -459,14 +461,14 @@ object ModelEngine {
             }
         }
 
-        // Index existing plays by trackId & nameId to deduplicate direct 'loc:' scrobbles within +/-120s
+        // Collect direct 'loc:' scrobbles separately so we can deduplicate them by BOTH raw ID AND canonical songId!
+        val locCandidatePlays = mutableListOf<PlayEvent>()
         if (locChunks.isNotEmpty()) {
-            val byTid = HashMap<String, MutableList<Long>>()
-            val byNid = HashMap<String, MutableList<Long>>()
+            val baseByNid = HashMap<String, MutableList<Long>>()
             for (p in plays) {
-                byTid.getOrPut(p.trackId) { mutableListOf() }.add(p.ts)
-                p.nameId?.let { byNid.getOrPut(it) { mutableListOf() }.add(p.ts) }
+                p.nameId?.let { baseByNid.getOrPut(it) { mutableListOf() }.add(p.ts) }
             }
+            val locSeen = HashSet<String>()
             for (chunk in locChunks) {
                 runCatching {
                     val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
@@ -474,29 +476,27 @@ object ModelEngine {
                         val row = el.jsonArray
                         val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                         val nid = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+                        if (!locSeen.add("$ts:$nid")) continue
                         val (ignored, tid) = resolveName(nid)
                         if (ignored) continue
-                        val dupByNid = byNid[nid]?.any { abs(it - ts) <= 120L } == true
-                        if (dupByNid) continue
+                        if (baseByNid[nid]?.any { abs(it - ts) <= 300L } == true) continue
                         if (tid == null) {
                             addUnresolved(nid, ts)
                             continue
                         }
-                        val dupByTid = byTid[tid]?.any { abs(it - ts) <= 120L } == true
-                        if (dupByTid) continue
-                        plays.add(PlayEvent(ts, tid, 0L, nid, true))
-                        byTid.getOrPut(tid) { mutableListOf() }.add(ts)
-                        byNid.getOrPut(nid) { mutableListOf() }.add(ts)
-                        lfmCount++
+                        locCandidatePlays.add(PlayEvent(ts, tid, 0L, nid, true))
                     }
                 }
             }
         }
 
-        plays.sortBy { it.ts }
-
-        // Ensure stub track exists for every played trackId
+        // Ensure stub track exists for every played trackId (including loc candidates)
         for (p in plays) {
+            if (!tracksMap.containsKey(p.trackId)) {
+                addTrack(TrackRecord(id = p.trackId, name = "…", st = "stub"))
+            }
+        }
+        for (p in locCandidatePlays) {
             if (!tracksMap.containsKey(p.trackId)) {
                 addTrack(TrackRecord(id = p.trackId, name = "…", st = "stub"))
             }
@@ -586,6 +586,29 @@ object ModelEngine {
             songOf[t.id] = root
             versionBuckets.getOrPut(root) { mutableListOf() }.add(t.id)
         }
+
+        // Now deduplicate direct 'loc:' scrobbles against sp/lfm plays using CANONICAL songId (+/-300s)!
+        // This guarantees zero duplicates even when Spotify Extended History uses a different trackId/edition
+        // than Deezer/Single matched by the direct scrobbler, while preserving exact Spotify ms_played!
+        if (locCandidatePlays.isNotEmpty()) {
+            val byCanonSong = HashMap<String, MutableList<Long>>()
+            for (p in plays) {
+                val sid = songOf[p.trackId] ?: p.trackId
+                byCanonSong.getOrPut(sid) { mutableListOf() }.add(p.ts)
+            }
+            for (lp in locCandidatePlays) {
+                val sid = songOf[lp.trackId] ?: lp.trackId
+                val existingTsList = byCanonSong[sid]
+                if (existingTsList != null && existingTsList.any { abs(it - lp.ts) <= 300L }) {
+                    continue
+                }
+                plays.add(lp)
+                byCanonSong.getOrPut(sid) { mutableListOf() }.add(lp.ts)
+                lfmCount++
+            }
+        }
+
+        plays.sortBy { it.ts }
 
         val songsMap = LinkedHashMap<String, ResolvedSong>()
         for ((rootId, verIds) in versionBuckets) {
