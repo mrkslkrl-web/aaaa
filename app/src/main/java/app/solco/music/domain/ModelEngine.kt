@@ -300,17 +300,61 @@ object ModelEngine {
         for (t in raw.tracks.values) addTrack(t)
 
         // 3b. Instant album linking for imported Spotify stub tracks (using hint.al + canonical artist)
-        // and backfill al.tracks for partial albums so newly imported plays count immediately in Album rankings!
+        // and backfill al.tracks for partial/missing albums so newly imported plays count immediately in Album rankings!
         val existingAlbumByKey = HashMap<String, String>()
+        val albumsByCleanTitle = HashMap<String, MutableList<String>>()
         for (al in albumsMap.values.sortedWith(
             compareByDescending<ResolvedAlbum> { it.st == "ok" }
                 .thenByDescending { TextNormalizer.isSpotifyId(it.id) }
                 .thenByDescending { it.tracks.size }
         )) {
-            val primaryArtist = al.artists.firstOrNull()?.first.orEmpty()
             val cleanAl = TextNormalizer.cleanAlbumTitle(al.name)
-            if (cleanAl.isNotEmpty() && primaryArtist.isNotEmpty()) {
-                existingAlbumByKey.putIfAbsent("$cleanAl|$primaryArtist", al.id)
+            if (cleanAl.isEmpty()) continue
+            albumsByCleanTitle.getOrPut(cleanAl) { mutableListOf() }.add(al.id)
+            for ((aid, _) in al.artists) {
+                if (aid.isNotEmpty() && aid != "n:") {
+                    existingAlbumByKey.putIfAbsent("$cleanAl|$aid", al.id)
+                }
+            }
+        }
+        val uniqueAlbumByCleanTitle = HashMap<String, String>()
+        for ((cleanAl, ids) in albumsByCleanTitle) {
+            if (cleanAl.length >= 5 && ids.size == 1) {
+                uniqueAlbumByCleanTitle[cleanAl] = ids.first()
+            }
+        }
+
+        // If any track points to an albumId that is completely missing from albumsMap, synthesize it
+        // from all tracks sharing that albumId so those plays are NEVER lost!
+        val missingAlbumTracks = LinkedHashMap<String, MutableList<ResolvedTrack>>()
+        for (t in tracksMap.values) {
+            val aid = t.albumId ?: continue
+            if (!albumsMap.containsKey(aid)) {
+                missingAlbumTracks.getOrPut(aid) { mutableListOf() }.add(t)
+            }
+        }
+        for ((missingAlId, trs) in missingAlbumTracks) {
+            val first = trs.first()
+            val alName = trs.firstNotNullOfOrNull { it.albumHint?.takeIf { h -> h.isNotBlank() } } ?: first.name
+            val alArtists = trs.flatMap { it.artists }.distinctBy { it.first }.take(2)
+            val tids = trs.map { it.id }.distinct()
+            val newAl = ResolvedAlbum(
+                id = missingAlId,
+                name = alName,
+                type = if (tids.size >= ALBUM_MIN_TRACKS) "album" else "",
+                total = tids.size,
+                date = "",
+                img = null,
+                artists = alArtists,
+                tracks = tids,
+                st = "part"
+            )
+            albumsMap[missingAlId] = newAl
+            val cleanAl = TextNormalizer.cleanAlbumTitle(alName)
+            if (cleanAl.isNotEmpty()) {
+                for ((aid, _) in alArtists) {
+                    if (aid.isNotEmpty() && aid != "n:") existingAlbumByKey.putIfAbsent("$cleanAl|$aid", missingAlId)
+                }
             }
         }
 
@@ -319,16 +363,26 @@ object ModelEngine {
             val t = tracksMap[tid] ?: continue
             if (t.albumId != null) continue
             val hintAl = t.albumHint?.trim().orEmpty()
-            val firstArtist = t.artists.firstOrNull() ?: continue
-            if (hintAl.isBlank() || firstArtist.first == "n:") continue
+            if (hintAl.isBlank()) continue
             val cleanHintAl = TextNormalizer.cleanAlbumTitle(hintAl)
             if (cleanHintAl.isBlank()) continue
-            val key = "$cleanHintAl|${firstArtist.first}"
-            val existingAlId = existingAlbumByKey[key]
+
+            var existingAlId: String? = null
+            for ((aid, _) in t.artists) {
+                if (aid.isNotEmpty() && aid != "n:") {
+                    existingAlId = existingAlbumByKey["$cleanHintAl|$aid"]
+                    if (existingAlId != null) break
+                }
+            }
+            if (existingAlId == null) {
+                existingAlId = uniqueAlbumByCleanTitle[cleanHintAl]
+            }
+
             if (existingAlId != null) {
                 tracksMap[tid] = t.copy(albumId = existingAlId)
             } else {
-                orphanStubsByAlbumKey.getOrPut(key) { mutableListOf() }.add(t)
+                val firstArtist = t.artists.firstOrNull()?.takeIf { it.first != "n:" } ?: continue
+                orphanStubsByAlbumKey.getOrPut("$cleanHintAl|${firstArtist.first}") { mutableListOf() }.add(t)
             }
         }
 

@@ -497,7 +497,10 @@ class MusicApiClients(
         album: String = ""
     ): List<MatchedTrackResult> {
         val cleanTrack = TextNormalizer.stripFeaturing(track)
+        val cleanAlbum = TextNormalizer.cleanAlbumTitle(album)
         val queries = listOfNotNull(
+            if (artist.isNotBlank() && cleanAlbum.isNotBlank() && cleanTrack.isNotBlank())
+                "artist:\"$artist\" album:\"$album\" track:\"$cleanTrack\"" else null,
             if (artist.isNotBlank() && cleanTrack.isNotBlank()) "artist:\"$artist\" track:\"$cleanTrack\"" else null,
             "$artist $cleanTrack".trim().takeIf { it.isNotBlank() }
         ).distinct()
@@ -507,7 +510,7 @@ class MusicApiClients(
         val results = LinkedHashMap<String, MatchedTrackResult>()
 
         for (q in queries) {
-            val root = deezerGet("/search/track?limit=10&q=${enc(q)}") ?: continue
+            val root = deezerGet("/search/track?limit=12&q=${enc(q)}") ?: continue
             val data = root["data"]?.jsonArray ?: continue
             for (el in data) {
                 val o = el as? JsonObject ?: continue
@@ -544,9 +547,66 @@ class MusicApiClients(
                     )
                 )
             }
-            if (results.values.any { isStrongMatch(it, targetArtist, targetTrack) }) break
+            val hasAlbumExactHit = cleanAlbum.isNotEmpty() && results.values.any {
+                isStrongMatch(it, targetArtist, targetTrack) &&
+                    TextNormalizer.cleanAlbumTitle(it.albumName) == cleanAlbum
+            }
+            if (hasAlbumExactHit || (cleanAlbum.isEmpty() && results.values.any { isStrongMatch(it, targetArtist, targetTrack) })) {
+                break
+            }
         }
-        return results.values.sortedByDescending { matchScore(it, targetArtist, targetTrack, TextNormalizer.cleanAlbumTitle(album)) }
+        return results.values.sortedByDescending { matchScore(it, targetArtist, targetTrack, cleanAlbum) }
+    }
+
+    /**
+     * Searches Deezer directly for an album by (artist, albumName) and returns the best matching `dz:{id}` album ID.
+     * Used for ultra-fast album-first resolution of imported Spotify Extended Streaming History tracks.
+     */
+    suspend fun searchDeezerAlbumId(artist: String, albumName: String): String? {
+        val targetAl = TextNormalizer.cleanAlbumTitle(albumName)
+        val targetArt = TextNormalizer.norm(artist)
+        if (targetAl.isEmpty()) return null
+
+        val queries = listOfNotNull(
+            if (artist.isNotBlank()) "artist:\"$artist\" album:\"$albumName\"" else null,
+            "$artist $albumName".trim().takeIf { it.isNotBlank() }
+        ).distinct()
+
+        var bestId: String? = null
+        var bestScore = 0
+
+        for (q in queries) {
+            val root = deezerGet("/search/album?limit=8&q=${enc(q)}") ?: continue
+            val data = root["data"]?.jsonArray ?: continue
+            for (el in data) {
+                val o = el as? JsonObject ?: continue
+                val idNum = o["id"]?.jsonPrimitive?.longOrNull ?: continue
+                val title = o["title"]?.jsonPrimitive?.contentOrNull ?: continue
+                val nbTracks = o["nb_tracks"]?.jsonPrimitive?.intOrNull ?: 0
+                val candArt = TextNormalizer.norm(o["artist"]?.jsonObject?.get("name")?.jsonPrimitive?.contentOrNull)
+                val candAl = TextNormalizer.cleanAlbumTitle(title)
+
+                val alExact = candAl == targetAl
+                val alClose = !alExact && candAl.length >= 4 && targetAl.length >= 4 &&
+                    (candAl.startsWith(targetAl) || targetAl.startsWith(candAl))
+                if (!alExact && !alClose) continue
+
+                val artMatch = targetArt.isEmpty() ||
+                    candArt == targetArt ||
+                    (candArt.length >= 3 && targetArt.length >= 3 && (candArt.contains(targetArt) || targetArt.contains(candArt)))
+                if (!artMatch) continue
+
+                var score = if (alExact) 100 else 65
+                if (candArt == targetArt) score += 50 else score += 25
+                if (nbTracks >= ModelEngine.ALBUM_MIN_TRACKS) score += 20
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = "dz:$idNum"
+                }
+            }
+            if (bestScore >= 160) break
+        }
+        return bestId
     }
 
     suspend fun getDeezerAlbum(dzAlbumId: String): FullAlbumResult? {
@@ -804,7 +864,10 @@ class MusicApiClients(
         if (candArtists.any { it == targetArtistNorm }) score += 45
         else if (candArtists.any { it.contains(targetArtistNorm) || targetArtistNorm.contains(it) }) score += 25
 
-        if (targetAlbumClean.isNotEmpty() && candAlbum == targetAlbumClean) score += 20
+        if (targetAlbumClean.isNotEmpty() && candAlbum == targetAlbumClean) score += 50
+        else if (targetAlbumClean.isNotEmpty() && candAlbum.length >= 4 && targetAlbumClean.length >= 4 &&
+            (candAlbum.contains(targetAlbumClean) || targetAlbumClean.contains(candAlbum))
+        ) score += 30
         if (item.source == "sp") score += 10
         if (item.albumImg != null) score += 3
         return score

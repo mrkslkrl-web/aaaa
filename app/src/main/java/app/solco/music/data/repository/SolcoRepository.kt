@@ -859,62 +859,64 @@ class SolcoRepository(
         val unresolvedList = _state.value.model.unresolved.values
             .sortedByDescending { it.count }
             .take(maxItems)
-        if (unresolvedList.isEmpty()) return@withContext
 
-        _state.update { it.copy(matching = true, matchProgress = "0/${unresolvedList.size}") }
-        val spCfg = _state.value.spotifyConfig
-        val hasSpotify = spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()
+        if (unresolvedList.isNotEmpty()) {
+            _state.update { it.copy(matching = true, matchProgress = "Brani 0/${unresolvedList.size}") }
+            val spCfg = _state.value.spotifyConfig
+            val hasSpotify = spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()
 
-        // Build local fast lookup index of already-known tracks!
-        val localIndex = HashMap<String, String>()
-        for (t in _state.value.model.tracks.values) {
-            if (t.st != "ok" && t.st != "part") continue
-            val aNorm = TextNormalizer.norm(t.artists.firstOrNull()?.second)
-            val tClean = TextNormalizer.cleanTrackTitle(t.name)
-            if (aNorm.isNotEmpty() && tClean.isNotEmpty()) {
-                localIndex.putIfAbsent("$aNorm|$tClean", t.id)
-            }
-        }
-
-        var matchedCount = 0
-        try {
-            unresolvedList.forEachIndexed { idx, entry ->
-                _state.update { it.copy(matchProgress = "${idx + 1}/${unresolvedList.size}") }
-                val aNorm = TextNormalizer.norm(entry.artist)
-                val tClean = TextNormalizer.cleanTrackTitle(entry.track)
-
-                // 1. Instant local catalog match (zero network calls!)
-                val localHit = localIndex["$aNorm|$tClean"]
-                if (localHit != null) {
-                    markNameMatched(entry.nameId, localHit)
-                    matchedCount++
-                    return@forEachIndexed
-                }
-
-                // 2. Spotify search (exact + cleaned title fallback)
-                var best: MatchedTrackResult? = null
-                if (hasSpotify) {
-                    val spCands = musicApi.searchSpotifyTracks(spCfg, entry.artist, entry.track, entry.album)
-                    best = spCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) }
-                }
-
-                // 3. Deezer fallback (finds tracks Spotify misses or when Spotify creds are missing!)
-                if (best == null) {
-                    val dzCands = musicApi.searchDeezerTracks(entry.artist, entry.track, entry.album)
-                    best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) }
-                }
-
-                if (best != null) {
-                    persistMatchedTrackAndAlbum(best)
-                    markNameMatched(entry.nameId, best.trackId)
-                    localIndex["$aNorm|$tClean"] = best.trackId
-                    matchedCount++
+            // Build local fast lookup index of already-known tracks!
+            val localIndex = HashMap<String, String>()
+            for (t in _state.value.model.tracks.values) {
+                if (t.st != "ok" && t.st != "part") continue
+                val aNorm = TextNormalizer.norm(t.artists.firstOrNull()?.second)
+                val tClean = TextNormalizer.cleanTrackTitle(t.name)
+                if (aNorm.isNotEmpty() && tClean.isNotEmpty()) {
+                    localIndex.putIfAbsent("$aNorm|$tClean", t.id)
                 }
             }
-            if (matchedCount > 0) rebuildModel()
-        } finally {
-            _state.update { it.copy(matching = false, matchProgress = "") }
+
+            var matchedCount = 0
+            try {
+                unresolvedList.forEachIndexed { idx, entry ->
+                    _state.update { it.copy(matchProgress = "Brani ${idx + 1}/${unresolvedList.size}") }
+                    val aNorm = TextNormalizer.norm(entry.artist)
+                    val tClean = TextNormalizer.cleanTrackTitle(entry.track)
+
+                    // 1. Instant local catalog match (zero network calls!)
+                    val localHit = localIndex["$aNorm|$tClean"]
+                    if (localHit != null) {
+                        markNameMatched(entry.nameId, localHit)
+                        matchedCount++
+                        return@forEachIndexed
+                    }
+
+                    // 2. Spotify search (exact + cleaned title fallback)
+                    var best: MatchedTrackResult? = null
+                    if (hasSpotify) {
+                        val spCands = musicApi.searchSpotifyTracks(spCfg, entry.artist, entry.track, entry.album)
+                        best = spCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) }
+                    }
+
+                    // 3. Deezer fallback (finds tracks Spotify misses or when Spotify creds are missing!)
+                    if (best == null) {
+                        val dzCands = musicApi.searchDeezerTracks(entry.artist, entry.track, entry.album)
+                        best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) }
+                    }
+
+                    if (best != null) {
+                        persistMatchedTrackAndAlbum(best)
+                        markNameMatched(entry.nameId, best.trackId)
+                        localIndex["$aNorm|$tClean"] = best.trackId
+                        matchedCount++
+                    }
+                }
+                if (matchedCount > 0) rebuildModel()
+            } finally {
+                _state.update { it.copy(matching = false, matchProgress = "") }
+            }
         }
+        // ALWAYS run stub & album resolution even when unresolvedList is empty!
         resolveStubTracksAndArtists()
     }
 
@@ -924,6 +926,7 @@ class SolcoRepository(
      * with real cover art and full tracklists — even when Spotify Web API returns 403 or has no keys!
      */
     suspend fun resolveStubTracksAndArtists() = withContext(Dispatchers.IO) {
+        if (_state.value.matching) return@withContext
         val model = _state.value.model
         val lastPlayedByTid = HashMap<String, Long>()
         for (p in model.plays) {
@@ -931,125 +934,207 @@ class SolcoRepository(
             if (p.ts > prev) lastPlayedByTid[p.trackId] = p.ts
         }
 
-        // Prioritize most recently played stubs first (so last 7 days' plays always resolve FIRST!)
+        // Prioritize most recently played stubs first (so last 7 days' plays ALWAYS resolve FIRST!)
         val stubCandidates = model.tracks.values
             .filter {
-                it.st == "stub" || it.albumId.isNullOrBlank() ||
+                val rawRec = tracksMap[it.id]
+                val missingRealAlbum = rawRec?.album.isNullOrBlank() ||
+                    rawRec?.album?.startsWith("hint:") == true ||
+                    !albumsMap.containsKey(rawRec?.album)
+                it.st == "stub" || missingRealAlbum ||
                     it.name == "?" || it.name == "…" || it.name == "Brano sconosciuto" ||
                     it.artists.isEmpty() || it.artists.any { a -> a.second == "?" || a.second == "…" }
             }
             .sortedByDescending { lastPlayedByTid[it.id] ?: 0L }
 
+        val cutoff30d = System.currentTimeMillis() / 1000L - 30L * 86400L
+        val recentUnloadedAlbums = LinkedHashSet<String>()
+        for (p in model.plays.asReversed()) {
+            if (p.ts < cutoff30d) break
+            val alId = tracksMap[p.trackId]?.album?.takeIf { it.isNotBlank() && !it.startsWith("hint:") } ?: continue
+            if (albumsMap[alId]?.st != "ok") recentUnloadedAlbums.add(alId)
+        }
+
+        if (stubCandidates.isEmpty() && recentUnloadedAlbums.isEmpty()) return@withContext
+
+        _state.update { it.copy(matching = true, matchProgress = "Collego album…") }
         val spCfg = _state.value.spotifyConfig
         val hasSpotify = spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()
         var resolvedAny = false
-        val albumsToHydrate = LinkedHashSet<String>()
+        val albumsToHydrate = LinkedHashSet<String>(recentUnloadedAlbums)
         val resolvedIds = HashSet<String>()
 
-        // 1. Instant local catalog match (0 network calls — copies album/dur/isrc from any resolved version)
-        val localResolvedByKey = HashMap<String, TrackRecord>()
-        for (t in model.tracks.values) {
-            if (t.st != "ok" || t.albumId.isNullOrBlank()) continue
-            val aNorm = TextNormalizer.norm(t.artists.firstOrNull()?.second)
-            val tClean = TextNormalizer.cleanTrackTitle(t.name)
-            if (aNorm.isNotEmpty() && tClean.isNotEmpty()) {
-                val rawRec = tracksMap[t.id] ?: continue
-                localResolvedByKey.putIfAbsent("$aNorm|$tClean", rawRec)
+        try {
+            // 1. Instant local catalog match (0 network calls — copies album/dur/isrc from any resolved version)
+            val localResolvedByKey = HashMap<String, TrackRecord>()
+            for (t in model.tracks.values) {
+                if (t.st != "ok" || t.albumId.isNullOrBlank() || t.albumId.startsWith("hint:")) continue
+                val aNorm = TextNormalizer.norm(t.artists.firstOrNull()?.second)
+                val tClean = TextNormalizer.cleanTrackTitle(t.name)
+                if (aNorm.isNotEmpty() && tClean.isNotEmpty()) {
+                    val rawRec = tracksMap[t.id] ?: continue
+                    localResolvedByKey.putIfAbsent("$aNorm|$tClean", rawRec)
+                }
             }
-        }
-        val nowMs = System.currentTimeMillis()
-        for (stub in stubCandidates) {
-            if (stub.name == "?" || stub.name == "…" || stub.name == "Brano sconosciuto") continue
-            val aNorm = TextNormalizer.norm(stub.artists.firstOrNull()?.second)
-            val tClean = TextNormalizer.cleanTrackTitle(stub.name)
-            if (aNorm.isEmpty() || tClean.isEmpty()) continue
-            val hit = localResolvedByKey["$aNorm|$tClean"] ?: continue
-            if (hit.id == stub.id || hit.album.isNullOrBlank()) continue
-            val te = TrackEntity(
-                id = stub.id, name = hit.name, album = hit.album, dur = hit.dur, isrc = hit.isrc,
-                artistsJson = hit.artistsJson, hintJson = null, st = "ok",
-                disc = hit.disc, num = hit.num, tries = 0, u = nowMs
-            )
-            tracksMap[stub.id] = te.toRecord()
-            dao.upsertTracks(listOf(te))
-            writeAndSync(
-                "tracks", stub.id,
-                mapOf(
-                    "id" to stub.id, "name" to te.name, "album" to te.album, "dur" to te.dur,
-                    "isrc" to te.isrc, "artists" to te.artistsJson, "hint" to null, "st" to "ok",
-                    "disc" to te.disc, "num" to te.num, "tries" to 0
+            val nowMs = System.currentTimeMillis()
+            for (stub in stubCandidates) {
+                if (stub.name == "?" || stub.name == "…" || stub.name == "Brano sconosciuto") continue
+                val aNorm = TextNormalizer.norm(stub.artists.firstOrNull()?.second)
+                val tClean = TextNormalizer.cleanTrackTitle(stub.name)
+                if (aNorm.isEmpty() || tClean.isEmpty()) continue
+                val hit = localResolvedByKey["$aNorm|$tClean"] ?: continue
+                if (hit.id == stub.id || hit.album.isNullOrBlank()) continue
+                val te = TrackEntity(
+                    id = stub.id, name = hit.name, album = hit.album, dur = hit.dur, isrc = hit.isrc,
+                    artistsJson = hit.artistsJson, hintJson = null, st = "ok",
+                    disc = hit.disc, num = hit.num, tries = 0, u = nowMs
                 )
+                tracksMap[stub.id] = te.toRecord()
+                dao.upsertTracks(listOf(te))
+                writeAndSync(
+                    "tracks", stub.id,
+                    mapOf(
+                        "id" to stub.id, "name" to te.name, "album" to te.album, "dur" to te.dur,
+                        "isrc" to te.isrc, "artists" to te.artistsJson, "hint" to null, "st" to "ok",
+                        "disc" to te.disc, "num" to te.num, "tries" to 0
+                    )
+                )
+                hit.album?.let { albumsToHydrate.add(it) }
+                resolvedIds.add(stub.id)
+                resolvedAny = true
+            }
+            if (resolvedAny) rebuildModel()
+
+            // 2. ULTRA-FAST ALBUM-FIRST DEEZER RESOLUTION for Spotify stubs with (artist, albumHint)!
+            // Groups all tracks of the same album together -> 2 HTTP calls resolve ALL tracks + full album + cover art!
+            data class AlbumHintGroup(
+                val artistName: String,
+                val albumHint: String,
+                val stubs: MutableList<app.solco.music.data.model.ResolvedTrack> = mutableListOf(),
+                var latestPlayTs: Long = 0L
             )
-            hit.album?.let { albumsToHydrate.add(it) }
-            resolvedIds.add(stub.id)
-            resolvedAny = true
-        }
-        if (resolvedAny) rebuildModel()
-
-        // 2. Spotify batch tracks API (if configured — gracefully skipped if Dev Mode returns 403/empty)
-        val remainingStubs = stubCandidates.filter { it.id !in resolvedIds }
-        val spIds = remainingStubs.filter { TextNormalizer.isSpotifyId(it.id) }.map { it.id }.take(150)
-        if (hasSpotify && spIds.isNotEmpty()) {
-            val fetched = runCatching { musicApi.getSpotifyTracksBatch(spCfg, spIds) }.getOrDefault(emptyList())
-            for (m in fetched) {
-                persistMatchedTrackLightweight(m)
-                m.albumId?.let { albumsToHydrate.add(it) }
-                resolvedIds.add(m.trackId)
-                resolvedAny = true
-            }
-            if (fetched.isNotEmpty()) rebuildModel()
-        }
-
-        // 3. Deezer fallback for remaining recent stubs (works with ZERO Spotify credentials & never 403s!)
-        val stillRemaining = remainingStubs.filter { it.id !in resolvedIds }.take(100)
-        var batchCount = 0
-        for (stub in stillRemaining) {
-            if (stub.id.startsWith("dz:")) {
-                val m = runCatching { musicApi.getDeezerTrack(stub.id) }.getOrNull() ?: continue
-                persistMatchedTrackLightweight(m)
-                m.albumId?.let { albumsToHydrate.add(it) }
-                resolvedIds.add(stub.id)
-                resolvedAny = true
-                batchCount++
-            } else {
-                val artistName = stub.artists.firstOrNull()?.second?.takeIf { it.isNotBlank() && it != "?" && it != "…" }
+            val albumGroups = LinkedHashMap<String, AlbumHintGroup>()
+            for (stub in stubCandidates) {
+                if (stub.id in resolvedIds) continue
+                val alHint = stub.albumHint?.trim().orEmpty()
+                val artName = stub.artists.firstOrNull()?.second?.takeIf { it.isNotBlank() && it != "?" && it != "…" }
                     ?: continue
-                val trackName = stub.name.takeIf { it.isNotBlank() && it != "?" && it != "…" && it != "Brano sconosciuto" }
-                    ?: continue
-                val albumHint = stub.albumHint.orEmpty()
-                val aNorm = TextNormalizer.norm(artistName)
-                val tClean = TextNormalizer.cleanTrackTitle(trackName)
-                val dzCands = runCatching { musicApi.searchDeezerTracks(artistName, trackName, albumHint) }
-                    .getOrDefault(emptyList())
-                val best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) } ?: continue
-                // Save under the ORIGINAL stub.id so all Spotify 'sp:' chunks referencing stub.id resolve directly!
-                val mapped = best.copy(trackId = stub.id)
-                persistMatchedTrackLightweight(mapped)
-                best.albumId?.let { albumsToHydrate.add(it) }
-                resolvedIds.add(stub.id)
-                resolvedAny = true
-                batchCount++
+                if (alHint.isBlank()) continue
+                val gKey = "${TextNormalizer.norm(artName)}|${TextNormalizer.cleanAlbumTitle(alHint)}"
+                val grp = albumGroups.getOrPut(gKey) { AlbumHintGroup(artName, alHint) }
+                grp.stubs.add(stub)
+                val ts = lastPlayedByTid[stub.id] ?: 0L
+                if (ts > grp.latestPlayTs) grp.latestPlayTs = ts
             }
-            if (batchCount > 0 && batchCount % 12 == 0) rebuildModel()
-        }
 
-        // 4. Hydrate partial / stub albums touched by recent plays so they get full tracklists & cover art!
-        val cutoff30d = System.currentTimeMillis() / 1000L - 30L * 86400L
-        for (p in _state.value.model.plays) {
-            if (p.ts < cutoff30d) continue
-            val alId = _state.value.model.tracks[p.trackId]?.albumId ?: continue
-            if (!alId.startsWith("hint:") && albumsMap[alId]?.st != "ok") {
-                albumsToHydrate.add(alId)
+            val topGroups = albumGroups.values
+                .sortedByDescending { it.latestPlayTs }
+                .take(45)
+
+            topGroups.forEachIndexed { idx, grp ->
+                _state.update { it.copy(matchProgress = "Album ${idx + 1}/${topGroups.size}") }
+                val dzAlId = runCatching { musicApi.searchDeezerAlbumId(grp.artistName, grp.albumHint) }.getOrNull()
+                    ?: return@forEachIndexed
+                val full = runCatching { musicApi.getDeezerAlbum(dzAlId) }.getOrNull() ?: return@forEachIndexed
+                persistFullAlbum(full)
+                val fullByCleanTitle = HashMap<String, MatchedTrackResult>()
+                for (ft in full.tracks) {
+                    val ct = TextNormalizer.cleanTrackTitle(ft.title)
+                    if (ct.isNotEmpty()) fullByCleanTitle.putIfAbsent(ct, ft)
+                }
+                for (stub in grp.stubs) {
+                    val stClean = TextNormalizer.cleanTrackTitle(stub.name)
+                    val matchedTrack = fullByCleanTitle[stClean]
+                        ?: full.tracks.firstOrNull { ft ->
+                            val ct = TextNormalizer.cleanTrackTitle(ft.title)
+                            ct.length >= 4 && stClean.length >= 4 && (ct.startsWith(stClean) || stClean.startsWith(ct))
+                        }
+                    val mapped = if (matchedTrack != null) {
+                        matchedTrack.copy(trackId = stub.id)
+                    } else {
+                        // Track belongs to this album even if title differs slightly (e.g. bonus/punctuation)
+                        MatchedTrackResult(
+                            trackId = stub.id,
+                            title = stub.name,
+                            albumId = full.id,
+                            albumName = full.name,
+                            albumType = full.type,
+                            albumTotal = full.total,
+                            albumDate = full.date,
+                            albumImg = full.img,
+                            albumArtists = full.artists,
+                            trackArtists = full.artists.ifEmpty { stub.artists },
+                            durMs = stub.dur,
+                            isrc = stub.isrc,
+                            disc = stub.disc,
+                            trackNum = stub.num,
+                            source = "dz"
+                        )
+                    }
+                    persistMatchedTrackLightweight(mapped)
+                    resolvedIds.add(stub.id)
+                    resolvedAny = true
+                }
+                if ((idx + 1) % 3 == 0 || idx == topGroups.lastIndex) rebuildModel()
             }
-        }
-        var hydratedAny = false
-        for (alId in albumsToHydrate.take(35)) {
-            if (albumsMap[alId]?.st == "ok") continue
-            val loaded = runCatching { ensureAlbumLoaded(alId) }.getOrDefault(false)
-            if (loaded) hydratedAny = true
-        }
 
-        if (resolvedAny || hydratedAny) rebuildModel()
+            // 3. Spotify batch tracks API (if configured — gracefully skipped if Dev Mode returns 403/empty)
+            val remainingStubs = stubCandidates.filter { it.id !in resolvedIds }
+            val spIds = remainingStubs.filter { TextNormalizer.isSpotifyId(it.id) }.map { it.id }.take(150)
+            if (hasSpotify && spIds.isNotEmpty()) {
+                val fetched = runCatching { musicApi.getSpotifyTracksBatch(spCfg, spIds) }.getOrDefault(emptyList())
+                for (m in fetched) {
+                    persistMatchedTrackLightweight(m)
+                    m.albumId?.let { albumsToHydrate.add(it) }
+                    resolvedIds.add(m.trackId)
+                    resolvedAny = true
+                }
+                if (fetched.isNotEmpty()) rebuildModel()
+            }
+
+            // 4. Track-level Deezer fallback for remaining recent stubs (singles / no albumHint / unmatched albums)
+            val stillRemaining = remainingStubs.filter { it.id !in resolvedIds }.take(120)
+            stillRemaining.forEachIndexed { idx, stub ->
+                _state.update { it.copy(matchProgress = "Brani ${idx + 1}/${stillRemaining.size}") }
+                if (stub.id.startsWith("dz:")) {
+                    val m = runCatching { musicApi.getDeezerTrack(stub.id) }.getOrNull() ?: return@forEachIndexed
+                    persistMatchedTrackLightweight(m)
+                    m.albumId?.let { albumsToHydrate.add(it) }
+                    resolvedIds.add(stub.id)
+                    resolvedAny = true
+                } else {
+                    val artistName = stub.artists.firstOrNull()?.second?.takeIf { it.isNotBlank() && it != "?" && it != "…" }
+                        ?: return@forEachIndexed
+                    val trackName = stub.name.takeIf { it.isNotBlank() && it != "?" && it != "…" && it != "Brano sconosciuto" }
+                        ?: return@forEachIndexed
+                    val albumHint = stub.albumHint.orEmpty()
+                    val aNorm = TextNormalizer.norm(artistName)
+                    val tClean = TextNormalizer.cleanTrackTitle(trackName)
+                    val dzCands = runCatching { musicApi.searchDeezerTracks(artistName, trackName, albumHint) }
+                        .getOrDefault(emptyList())
+                    val best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) } ?: return@forEachIndexed
+                    val mapped = best.copy(trackId = stub.id)
+                    persistMatchedTrackLightweight(mapped)
+                    best.albumId?.let { albumsToHydrate.add(it) }
+                    resolvedIds.add(stub.id)
+                    resolvedAny = true
+                }
+                if ((idx + 1) % 10 == 0) rebuildModel()
+            }
+
+            // 5. Hydrate all partial / missing albums touched by recent plays so they get full tracklists & covers!
+            var hydratedAny = false
+            val hydrateList = albumsToHydrate.filter { !it.startsWith("hint:") && albumsMap[it]?.st != "ok" }.take(50)
+            hydrateList.forEachIndexed { idx, alId ->
+                _state.update { it.copy(matchProgress = "Copertine ${idx + 1}/${hydrateList.size}") }
+                val loaded = runCatching { ensureAlbumLoaded(alId) }.getOrDefault(false)
+                if (loaded) hydratedAny = true
+            }
+
+            if (resolvedAny || hydratedAny) rebuildModel()
+        } finally {
+            _state.update { it.copy(matching = false, matchProgress = "") }
+        }
     }
 
     private suspend fun persistMatchedTrackLightweight(m: MatchedTrackResult) {
@@ -1270,17 +1355,16 @@ class SolcoRepository(
             else -> null
         }
         // Fallback to Deezer if Spotify album API returned null/403 or credentials are absent
-        if (full == null && existing != null && existing.name.isNotBlank() && existing.name != "…") {
-            val resolvedArt = _state.value.model.albums[albumId]?.artists?.firstOrNull()?.second.orEmpty()
-            val dzCands = runCatching { musicApi.searchDeezerTracks(resolvedArt, existing.name, existing.name) }
-                .getOrDefault(emptyList())
-            val dzAlId = dzCands.firstOrNull { cand ->
-                val alClean = TextNormalizer.cleanAlbumTitle(cand.albumName)
-                val exClean = TextNormalizer.cleanAlbumTitle(existing.name)
-                alClean.isNotEmpty() && exClean.isNotEmpty() && (alClean == exClean || alClean.contains(exClean) || exClean.contains(alClean))
-            }?.albumId ?: dzCands.firstOrNull()?.albumId
-            if (dzAlId != null) {
-                full = runCatching { musicApi.getDeezerAlbum(dzAlId) }.getOrNull()
+        if (full == null) {
+            val modelAl = _state.value.model.albums[albumId]
+            val targetAlName = existing?.name?.takeIf { it.isNotBlank() && it != "…" }
+                ?: modelAl?.name?.takeIf { it.isNotBlank() && it != "…" }
+            if (targetAlName != null) {
+                val resolvedArt = modelAl?.artists?.firstOrNull()?.second.orEmpty()
+                val dzAlId = runCatching { musicApi.searchDeezerAlbumId(resolvedArt, targetAlName) }.getOrNull()
+                if (dzAlId != null) {
+                    full = runCatching { musicApi.getDeezerAlbum(dzAlId) }.getOrNull()
+                }
             }
         }
         if (full != null) {
@@ -1674,15 +1758,18 @@ class SolcoRepository(
                     val uriStr = o["spotify_track_uri"]?.jsonPrimitive?.contentOrNull
                     val tid = TextNormalizer.extractSpotifyId(uriStr, "track")
                     val ref = if (tid != null) {
-                        // Seed rich metadata hint right away so newly imported tracks NEVER show "?"
-                        if (!tracksMap.containsKey(tid) && !newTrackHints.containsKey(tid)) {
+                        // Seed rich metadata hint right away so newly imported (or previously empty stub) tracks NEVER lose album info
+                        val existingTr = tracksMap[tid]
+                        val needsHint = existingTr == null ||
+                            (existingTr.st == "stub" && (existingTr.hintJson.isNullOrBlank() || existingTr.name == "…" || existingTr.name == "?"))
+                        if (needsHint && !newTrackHints.containsKey(tid)) {
                             val hintJson = buildJsonObject {
                                 if (arName.isNotBlank()) put("an", arName)
                                 if (alName.isNotBlank()) put("al", alName)
                             }.toString()
                             val te = TrackEntity(
-                                id = tid, name = trName, album = null, dur = 0L, isrc = null,
-                                artistsJson = "[]", hintJson = hintJson, st = "stub", disc = 1, num = 0, tries = 0, u = nowMs
+                                id = tid, name = trName, album = existingTr?.album, dur = existingTr?.dur ?: 0L, isrc = existingTr?.isrc,
+                                artistsJson = existingTr?.artistsJson ?: "[]", hintJson = hintJson, st = "stub", disc = 1, num = 0, tries = 0, u = nowMs
                             )
                             newTrackHints[tid] = te
                         }

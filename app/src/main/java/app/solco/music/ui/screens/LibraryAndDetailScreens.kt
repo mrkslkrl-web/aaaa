@@ -271,6 +271,23 @@ fun LibraryScreen(
                         Text("Aggiorna foto", fontSize = 11.sp, color = SolcoColors.AccentCyan)
                     }
                 }
+            } else if (kind == "album") {
+                OutlinedButton(
+                    onClick = { vm.runMatcherNow() },
+                    enabled = !state.matching,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (state.matching) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = SolcoColors.AccentPink)
+                        Spacer(Modifier.width(6.dp))
+                        Text(state.matchProgress.ifBlank { "Aggiorno…" }, fontSize = 11.sp, color = SolcoColors.AccentPink)
+                    } else {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp), tint = SolcoColors.AccentPink)
+                        Spacer(Modifier.width(5.dp))
+                        Text("Collega album", fontSize = 11.sp, color = SolcoColors.AccentPink)
+                    }
+                }
             }
         }
 
