@@ -102,9 +102,39 @@ class MusicApiClients(
 
     // ==================== LAST.FM ====================
 
+    private suspend fun getLastFmText(url: String): String = withContext(Dispatchers.IO) {
+        var lastErr = "Last.fm non risponde (server temporaneamente non raggiungibile)"
+        for (attempt in 0 until 3) {
+            val resPair = runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "SolcoAndroid/2.5")
+                    .get()
+                    .build()
+                http.newCall(req).execute().use { res ->
+                    res.code to (res.body?.string().orEmpty())
+                }
+            }.getOrNull()
+
+            if (resPair != null) {
+                val (code, body) = resPair
+                if (code in 200..299 && body.isNotBlank()) return@withContext body
+                // Last.fm returns JSON error payloads even on 400/403/500 — return them so caller parses the exact reason!
+                if (body.trimStart().startsWith("{") && body.contains("\"error\"")) {
+                    // Retry transient Last.fm error 8 ("Operation failed") or 16 ("Temporarily unavailable")
+                    val errCode = runCatching { json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.intOrNull }.getOrNull()
+                    if (errCode != 8 && errCode != 16) return@withContext body
+                }
+                lastErr = "Last.fm HTTP $code (server temporaneamente occupato)"
+            }
+            if (attempt < 2) delay(1_500L * (attempt + 1))
+        }
+        throw IllegalStateException(lastErr)
+    }
+
     suspend fun getLastFmProfile(cfg: LastFmConfig): LastFmProfile = withContext(Dispatchers.IO) {
         val url = "https://ws.audioscrobbler.com/2.0/?method=user.getinfo&user=${enc(cfg.user)}&api_key=${enc(cfg.key)}&format=json"
-        val body = getText(url) ?: throw IllegalStateException("Last.fm non risponde")
+        val body = getLastFmText(url)
         val root = json.parseToJsonElement(body).jsonObject
         root["error"]?.jsonPrimitive?.intOrNull?.let { code ->
             val msg = root["message"]?.jsonPrimitive?.contentOrNull ?: "errore $code"
@@ -132,7 +162,7 @@ class MusicApiClients(
             append("&to=").append(toSec)
             if (fromSec > 0L) append("&from=").append(fromSec)
         }
-        val body = getText(url) ?: throw IllegalStateException("Last.fm non risponde")
+        val body = getLastFmText(url)
         val root = json.parseToJsonElement(body).jsonObject
         root["error"]?.jsonPrimitive?.intOrNull?.let { code ->
             val msg = root["message"]?.jsonPrimitive?.contentOrNull ?: "errore $code"

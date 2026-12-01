@@ -1191,6 +1191,18 @@ fun SettingsScreen(
                 ) {
                     Text(if (lfmBusy) "Verifica…" else "Salva & Sincronizza Last.fm", fontWeight = FontWeight.Bold)
                 }
+                if (lfm.user.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = {
+                            lfmUser = ""; lfmKey = ""; lfmErr = null
+                            vm.disconnectLastFm()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Scollega Last.fm (usa solo Tracciamento diretto)", color = SolcoColors.TextSecondary, fontSize = 12.sp)
+                    }
+                }
             }
         }
 

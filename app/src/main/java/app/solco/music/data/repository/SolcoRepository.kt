@@ -286,10 +286,19 @@ class SolcoRepository(
                 flushOutbox()
                 pullAllFromFirestore()
                 rebuildModel()
-                // Sync Last.fm if configured
+                // Sync Last.fm if configured (isolated so a Last.fm server outage never breaks Solco sync!)
                 val lfmCfg = _state.value.lastFmConfig
                 if (lfmCfg.user.isNotBlank() && lfmCfg.key.isNotBlank()) {
-                    syncLastFm(lfmCfg)
+                    runCatching { syncLastFm(lfmCfg) }.onFailure { err ->
+                        runCatching {
+                            putKv(
+                                "lfm.status",
+                                json.encodeToString(
+                                    LastFmSyncStatus(ok = false, at = System.currentTimeMillis(), added = 0, done = false, error = err.message)
+                                )
+                            )
+                        }
+                    }
                 }
                 _state.update { it.copy(lastSyncMs = System.currentTimeMillis(), error = null) }
             } catch (e: Exception) {
@@ -581,6 +590,11 @@ class SolcoRepository(
         putKv("cfg.lastfm", json.encodeToString(cfg))
         putKv("lfm.profile", json.encodeToString(profile))
         profile
+    }
+
+    suspend fun disconnectLastFm() = withContext(Dispatchers.IO) {
+        putKv("cfg.lastfm", json.encodeToString(LastFmConfig("", "")))
+        putKv("lfm.now", "null")
     }
 
     suspend fun saveSpotifyConfig(id: String, secret: String): String? = withContext(Dispatchers.IO) {

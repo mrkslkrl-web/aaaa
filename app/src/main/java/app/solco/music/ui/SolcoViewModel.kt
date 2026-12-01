@@ -237,6 +237,13 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun disconnectLastFm() {
+        viewModelScope.launch {
+            repo.disconnectLastFm()
+            showToast("Last.fm scollegato (tutti gli ascolti passati restano salvati)")
+        }
+    }
+
     fun saveSpotify(id: String, secret: String, onDone: (String?) -> Unit) {
         viewModelScope.launch {
             val err = repo.saveSpotifyConfig(id, secret)
