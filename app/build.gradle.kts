@@ -14,8 +14,8 @@ android {
         applicationId = "app.solco.music.next"
         minSdk = 24
         targetSdk = 35
-        versionCode = 8
-        versionName = "2.5.0"
+        versionCode = 9
+        versionName = "2.5.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

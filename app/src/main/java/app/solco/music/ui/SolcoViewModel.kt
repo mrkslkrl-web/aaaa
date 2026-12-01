@@ -263,8 +263,9 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.importSpotifyFiles(uris) }
                 .onSuccess { summary ->
                     onDone(summary, null)
-                    showToast("Importati ${summary.keptPlays} ascolti!")
-                    repo.runSmartMatcher(maxItems = 80)
+                    showToast("Importati ${summary.keptPlays} ascolti! Aggiorno brani e album…")
+                    repo.resolveStubTracksAndArtists()
+                    repo.runSmartMatcher(maxItems = 120)
                 }
                 .onFailure { onDone(null, it.message ?: "Errore importazione") }
         }

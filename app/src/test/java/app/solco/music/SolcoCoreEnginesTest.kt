@@ -384,5 +384,76 @@ class SolcoCoreEnginesTest {
         assertNotNull(second)
         assertEquals(1700000180L, second?.uts)
     }
+
+    @Test
+    fun spotifyStubImport_countsImmediatelyInLast7DaysAlbumRankings() {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val twoDaysAgoEnd = nowSec - 2L * 86400L + 180L
+        val artId = "1234567890123456789012"
+        val existingAlbumId = "al_existing_locura"
+        val existingTrackId = "dz:1001"
+        val spStubExistingAlbum = "1111111111111111111111"
+        val spStubNew1 = "2222222222222222222221"
+        val spStubNew2 = "2222222222222222222222"
+        val spStubNew3 = "2222222222222222222223"
+        val spStubNew4 = "2222222222222222222224"
+
+        val raw = RawStoreSnapshot(
+            artists = mapOf(artId to ArtistRecord(artId, "Lazza", null, "ok")),
+            albums = mapOf(
+                existingAlbumId to AlbumRecord(
+                    id = existingAlbumId,
+                    name = "Locura",
+                    type = "album",
+                    total = 18,
+                    date = "2024-09-20",
+                    img = "https://img/locura.jpg",
+                    artistsJson = """[["$artId","Lazza"]]""",
+                    tracksJson = """["$existingTrackId"]""",
+                    st = "ok"
+                )
+            ),
+            tracks = mapOf(
+                existingTrackId to TrackRecord(existingTrackId, "100 Messaggi", existingAlbumId, 200_000L, null, """[["$artId","Lazza"]]""", null, "ok"),
+                // Newly imported Spotify stub matching existing album + existing song!
+                spStubExistingAlbum to TrackRecord(
+                    id = spStubExistingAlbum, name = "100 Messaggi", album = null, dur = 0L, isrc = null,
+                    artistsJson = "[]", hintJson = """{"an":"Lazza","al":"Locura"}""", st = "stub"
+                ),
+                // 4 newly imported Spotify stubs from a brand-new album not yet in albumsMap
+                spStubNew1 to TrackRecord(spStubNew1, "Intro", null, 0L, null, "[]", """{"an":"Lazza","al":"Nuovo Disco"}""", "stub"),
+                spStubNew2 to TrackRecord(spStubNew2, "Track Due", null, 0L, null, "[]", """{"an":"Lazza","al":"Nuovo Disco"}""", "stub"),
+                spStubNew3 to TrackRecord(spStubNew3, "Track Tre", null, 0L, null, "[]", """{"an":"Lazza","al":"Nuovo Disco"}""", "stub"),
+                spStubNew4 to TrackRecord(spStubNew4, "Track Quattro", null, 0L, null, "[]", """{"an":"Lazza","al":"Nuovo Disco"}""", "stub")
+            ),
+            chunks = mapOf(
+                "sp:2026-11" to ChunkRecord(
+                    "sp:2026-11",
+                    "sp",
+                    """[
+                        [$twoDaysAgoEnd,180000,"$spStubExistingAlbum"],
+                        [${twoDaysAgoEnd + 300},180000,"$spStubExistingAlbum"],
+                        [${twoDaysAgoEnd + 600},180000,"$spStubNew1"],
+                        [${twoDaysAgoEnd + 900},180000,"$spStubNew2"],
+                        [${twoDaysAgoEnd + 1200},180000,"$spStubNew3"],
+                        [${twoDaysAgoEnd + 1500},180000,"$spStubNew4"]
+                    ]""",
+                    6
+                )
+            )
+        )
+
+        val model = ModelEngine.buildModel(raw)
+        val stats7d = ModelEngine.computeStats(model, "d7")
+
+        // 1. Existing album 'Locura' MUST immediately show the 2 newly imported stub plays in d7!
+        assertEquals(2, stats7d.album[existingAlbumId]?.totalPlays)
+        // 2. Brand-new album 'Nuovo Disco' (4 stub tracks) MUST immediately appear in d7 album rankings!
+        val newAlbumEntry = stats7d.album.entries.firstOrNull { model.albums[it.key]?.name == "Nuovo Disco" }
+        assertNotNull(newAlbumEntry)
+        assertEquals(4, newAlbumEntry?.value?.totalPlays)
+        assertTrue((model.albums[newAlbumEntry!!.key]?.total ?: 0) >= ModelEngine.ALBUM_MIN_TRACKS)
+    }
 }
+
 

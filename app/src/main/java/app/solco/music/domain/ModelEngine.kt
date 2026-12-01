@@ -299,6 +299,85 @@ object ModelEngine {
         }
         for (t in raw.tracks.values) addTrack(t)
 
+        // 3b. Instant album linking for imported Spotify stub tracks (using hint.al + canonical artist)
+        // and backfill al.tracks for partial albums so newly imported plays count immediately in Album rankings!
+        val existingAlbumByKey = HashMap<String, String>()
+        for (al in albumsMap.values.sortedWith(
+            compareByDescending<ResolvedAlbum> { it.st == "ok" }
+                .thenByDescending { TextNormalizer.isSpotifyId(it.id) }
+                .thenByDescending { it.tracks.size }
+        )) {
+            val primaryArtist = al.artists.firstOrNull()?.first.orEmpty()
+            val cleanAl = TextNormalizer.cleanAlbumTitle(al.name)
+            if (cleanAl.isNotEmpty() && primaryArtist.isNotEmpty()) {
+                existingAlbumByKey.putIfAbsent("$cleanAl|$primaryArtist", al.id)
+            }
+        }
+
+        val orphanStubsByAlbumKey = LinkedHashMap<String, MutableList<ResolvedTrack>>()
+        for (tid in tracksMap.keys.toList()) {
+            val t = tracksMap[tid] ?: continue
+            if (t.albumId != null) continue
+            val hintAl = t.albumHint?.trim().orEmpty()
+            val firstArtist = t.artists.firstOrNull() ?: continue
+            if (hintAl.isBlank() || firstArtist.first == "n:") continue
+            val cleanHintAl = TextNormalizer.cleanAlbumTitle(hintAl)
+            if (cleanHintAl.isBlank()) continue
+            val key = "$cleanHintAl|${firstArtist.first}"
+            val existingAlId = existingAlbumByKey[key]
+            if (existingAlId != null) {
+                tracksMap[tid] = t.copy(albumId = existingAlId)
+            } else {
+                orphanStubsByAlbumKey.getOrPut(key) { mutableListOf() }.add(t)
+            }
+        }
+
+        // For brand-new albums with >= ALBUM_MIN_TRACKS distinct stub tracks, synthesize a temporary album
+        // so it appears in "Album più ascoltati" immediately even before Deezer/Spotify finishes fetching cover art!
+        for ((key, stubList) in orphanStubsByAlbumKey) {
+            val distinctTitles = stubList.map { TextNormalizer.cleanTrackTitle(it.name) }.filter { it.isNotBlank() }.distinct()
+            if (distinctTitles.size < ALBUM_MIN_TRACKS) continue
+            val first = stubList.first()
+            val synthAlId = "hint:${TextNormalizer.nameIdHash(key)}"
+            val synthName = first.albumHint?.trim().orEmpty().ifBlank { "Album" }
+            val synthArtists = listOfNotNull(first.artists.firstOrNull())
+            val trackIds = stubList.map { it.id }.distinct()
+            albumsMap[synthAlId] = ResolvedAlbum(
+                id = synthAlId,
+                name = synthName,
+                type = "album",
+                total = trackIds.size,
+                date = "",
+                img = null,
+                artists = synthArtists,
+                tracks = trackIds,
+                st = "part"
+            )
+            for (stTrack in stubList) {
+                tracksMap[stTrack.id] = stTrack.copy(albumId = synthAlId)
+            }
+        }
+
+        // Backfill album.tracks from all tracksMap entries pointing to each albumId (fixes partial 'part' albums)
+        val tracksByAlbumId = HashMap<String, MutableList<String>>()
+        for (t in tracksMap.values) {
+            val aid = t.albumId ?: continue
+            tracksByAlbumId.getOrPut(aid) { mutableListOf() }.add(t.id)
+        }
+        for (alId in albumsMap.keys.toList()) {
+            val al = albumsMap[alId] ?: continue
+            val linked = tracksByAlbumId[alId] ?: continue
+            val curSet = al.tracks.toHashSet()
+            val missing = linked.filter { it !in curSet }
+            if (missing.isNotEmpty()) {
+                val merged = al.tracks + missing
+                albumsMap[alId] = al.copy(
+                    tracks = merged,
+                    total = maxOf(al.total, merged.size)
+                )
+            }
+        }
+
         // 4. Enhanced Canonical Album Edition Deduplication
         // Collapses Standard / Deluxe / Expanded / Remastered / cross-source duplicates!
         val albumCanon = HashMap<String, String>()
@@ -538,9 +617,12 @@ object ModelEngine {
 
         val bySongKey = HashMap<String, MutableList<ResolvedTrack>>()
         for (t in tracksMap.values) {
-            if (t.st == "stub" || t.st == "err") continue
+            if (t.st == "err") continue
+            val cleanT = TextNormalizer.cleanTrackTitle(t.name)
+            if (cleanT.isBlank() || t.name == "?" || t.name == "…" || t.name == "Brano sconosciuto") continue
             val firstArtist = t.artists.firstOrNull()?.first ?: continue
-            val key = TextNormalizer.cleanTrackTitle(t.name) + "|" + firstArtist
+            if (firstArtist == "n:") continue
+            val key = "$cleanT|$firstArtist"
             bySongKey.getOrPut(key) { mutableListOf() }.add(t)
         }
         for (group in bySongKey.values) {
@@ -552,10 +634,12 @@ object ModelEngine {
                     if (a.id in splitSet || b.id in splitSet) continue
                     val sameCanonAlbum = a.albumId != null && b.albumId != null &&
                         (albumCanon[a.albumId] ?: a.albumId) == (albumCanon[b.albumId] ?: b.albumId)
-                    if (sameCanonAlbum && a.albumId == b.albumId) continue
+                    if (sameCanonAlbum && a.albumId == b.albumId && a.st != "stub" && b.st != "stub") continue
                     val closeDur = a.dur > 0 && b.dur > 0 && abs(a.dur - b.dur) <= 6000L
                     val sameIsrc = !a.isrc.isNullOrBlank() && a.isrc == b.isrc
-                    if (sameIsrc || closeDur || isSingleTrack(a) || isSingleTrack(b) || sameCanonAlbum) {
+                    val stubMerge = (a.st == "stub" || b.st == "stub") &&
+                        (sameCanonAlbum || a.albumId == null || b.albumId == null)
+                    if (sameIsrc || closeDur || isSingleTrack(a) || isSingleTrack(b) || sameCanonAlbum || stubMerge) {
                         union(a.id, b.id)
                     }
                 }
@@ -613,7 +697,8 @@ object ModelEngine {
         val songsMap = LinkedHashMap<String, ResolvedSong>()
         for ((rootId, verIds) in versionBuckets) {
             val vers = verIds.mapNotNull { tracksMap[it] }.sortedWith(
-                compareBy<ResolvedTrack> { if (isSingleTrack(it)) 0 else 1 }
+                compareByDescending<ResolvedTrack> { it.st == "ok" || it.st == "part" }
+                    .thenBy { if (isSingleTrack(it)) 0 else 1 }
                     .thenBy { if (TextNormalizer.isSpotifyId(it.id)) 0 else 1 }
                     .thenBy { it.albumId?.let { aid -> albumsMap[aid]?.date }?.ifBlank { "9999" } ?: "9999" }
             )
@@ -789,6 +874,24 @@ object ModelEngine {
                 sumPlays += n
                 sumMs += st?.ms ?: 0L
                 if (st != null && st.lastTs > lastTs) lastTs = st.lastTs
+            }
+
+            // Also count played tracks from alternate/merged editions (e.g. Deluxe/Deezer editions)
+            // without adding unheard bonus tracks into fullPlays calculation
+            for (edId in al.editions) {
+                if (edId == al.id) continue
+                val ed = model.albums[edId] ?: continue
+                for (tid in ed.tracks) {
+                    val disc = model.tracks[tid]?.disc ?: 1
+                    if (disc in offDiscs) continue
+                    val sid = model.songOf[tid] ?: tid
+                    if (!seenSongs.add(sid)) continue
+                    val st = finalSongs[sid] ?: continue
+                    if (st.plays <= 0) continue
+                    sumPlays += st.plays
+                    sumMs += st.ms
+                    if (st.lastTs > lastTs) lastTs = st.lastTs
+                }
             }
 
             trackPlayPairs.sortWith(compareBy<Pair<Int, String>> { it.first }.thenBy { fnvHash(it.second) })

@@ -919,41 +919,137 @@ class SolcoRepository(
     }
 
     /**
-     * Resolves stub / "?" / "…" tracks & artists in fast batches so no "?" entries remain in the library.
+     * Resolves stub / missing-album / "?" tracks & albums in newest-first priority order so
+     * newly imported Spotify Extended History plays appear immediately in Album rankings (7d/30d/all)
+     * with real cover art and full tracklists — even when Spotify Web API returns 403 or has no keys!
      */
     suspend fun resolveStubTracksAndArtists() = withContext(Dispatchers.IO) {
         val model = _state.value.model
-        val stubTrackIds = model.tracks.values
+        val lastPlayedByTid = HashMap<String, Long>()
+        for (p in model.plays) {
+            val prev = lastPlayedByTid[p.trackId] ?: 0L
+            if (p.ts > prev) lastPlayedByTid[p.trackId] = p.ts
+        }
+
+        // Prioritize most recently played stubs first (so last 7 days' plays always resolve FIRST!)
+        val stubCandidates = model.tracks.values
             .filter {
-                it.st == "stub" || it.name == "?" || it.name == "…" || it.name == "Brano sconosciuto" ||
+                it.st == "stub" || it.albumId.isNullOrBlank() ||
+                    it.name == "?" || it.name == "…" || it.name == "Brano sconosciuto" ||
                     it.artists.isEmpty() || it.artists.any { a -> a.second == "?" || a.second == "…" }
             }
-            .map { it.id }
-            .distinct()
-
-        if (stubTrackIds.isEmpty()) return@withContext
+            .sortedByDescending { lastPlayedByTid[it.id] ?: 0L }
 
         val spCfg = _state.value.spotifyConfig
         val hasSpotify = spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()
         var resolvedAny = false
+        val albumsToHydrate = LinkedHashSet<String>()
+        val resolvedIds = HashSet<String>()
 
-        val spIds = stubTrackIds.filter { TextNormalizer.isSpotifyId(it) }.take(200)
+        // 1. Instant local catalog match (0 network calls — copies album/dur/isrc from any resolved version)
+        val localResolvedByKey = HashMap<String, TrackRecord>()
+        for (t in model.tracks.values) {
+            if (t.st != "ok" || t.albumId.isNullOrBlank()) continue
+            val aNorm = TextNormalizer.norm(t.artists.firstOrNull()?.second)
+            val tClean = TextNormalizer.cleanTrackTitle(t.name)
+            if (aNorm.isNotEmpty() && tClean.isNotEmpty()) {
+                val rawRec = tracksMap[t.id] ?: continue
+                localResolvedByKey.putIfAbsent("$aNorm|$tClean", rawRec)
+            }
+        }
+        val nowMs = System.currentTimeMillis()
+        for (stub in stubCandidates) {
+            if (stub.name == "?" || stub.name == "…" || stub.name == "Brano sconosciuto") continue
+            val aNorm = TextNormalizer.norm(stub.artists.firstOrNull()?.second)
+            val tClean = TextNormalizer.cleanTrackTitle(stub.name)
+            if (aNorm.isEmpty() || tClean.isEmpty()) continue
+            val hit = localResolvedByKey["$aNorm|$tClean"] ?: continue
+            if (hit.id == stub.id || hit.album.isNullOrBlank()) continue
+            val te = TrackEntity(
+                id = stub.id, name = hit.name, album = hit.album, dur = hit.dur, isrc = hit.isrc,
+                artistsJson = hit.artistsJson, hintJson = null, st = "ok",
+                disc = hit.disc, num = hit.num, tries = 0, u = nowMs
+            )
+            tracksMap[stub.id] = te.toRecord()
+            dao.upsertTracks(listOf(te))
+            writeAndSync(
+                "tracks", stub.id,
+                mapOf(
+                    "id" to stub.id, "name" to te.name, "album" to te.album, "dur" to te.dur,
+                    "isrc" to te.isrc, "artists" to te.artistsJson, "hint" to null, "st" to "ok",
+                    "disc" to te.disc, "num" to te.num, "tries" to 0
+                )
+            )
+            hit.album?.let { albumsToHydrate.add(it) }
+            resolvedIds.add(stub.id)
+            resolvedAny = true
+        }
+        if (resolvedAny) rebuildModel()
+
+        // 2. Spotify batch tracks API (if configured — gracefully skipped if Dev Mode returns 403/empty)
+        val remainingStubs = stubCandidates.filter { it.id !in resolvedIds }
+        val spIds = remainingStubs.filter { TextNormalizer.isSpotifyId(it.id) }.map { it.id }.take(150)
         if (hasSpotify && spIds.isNotEmpty()) {
             val fetched = runCatching { musicApi.getSpotifyTracksBatch(spCfg, spIds) }.getOrDefault(emptyList())
             for (m in fetched) {
                 persistMatchedTrackLightweight(m)
+                m.albumId?.let { albumsToHydrate.add(it) }
+                resolvedIds.add(m.trackId)
                 resolvedAny = true
             }
+            if (fetched.isNotEmpty()) rebuildModel()
         }
 
-        val dzIds = stubTrackIds.filter { it.startsWith("dz:") }.take(60)
-        for (dzId in dzIds) {
-            val m = runCatching { musicApi.getDeezerTrack(dzId) }.getOrNull() ?: continue
-            persistMatchedTrackLightweight(m)
-            resolvedAny = true
+        // 3. Deezer fallback for remaining recent stubs (works with ZERO Spotify credentials & never 403s!)
+        val stillRemaining = remainingStubs.filter { it.id !in resolvedIds }.take(100)
+        var batchCount = 0
+        for (stub in stillRemaining) {
+            if (stub.id.startsWith("dz:")) {
+                val m = runCatching { musicApi.getDeezerTrack(stub.id) }.getOrNull() ?: continue
+                persistMatchedTrackLightweight(m)
+                m.albumId?.let { albumsToHydrate.add(it) }
+                resolvedIds.add(stub.id)
+                resolvedAny = true
+                batchCount++
+            } else {
+                val artistName = stub.artists.firstOrNull()?.second?.takeIf { it.isNotBlank() && it != "?" && it != "…" }
+                    ?: continue
+                val trackName = stub.name.takeIf { it.isNotBlank() && it != "?" && it != "…" && it != "Brano sconosciuto" }
+                    ?: continue
+                val albumHint = stub.albumHint.orEmpty()
+                val aNorm = TextNormalizer.norm(artistName)
+                val tClean = TextNormalizer.cleanTrackTitle(trackName)
+                val dzCands = runCatching { musicApi.searchDeezerTracks(artistName, trackName, albumHint) }
+                    .getOrDefault(emptyList())
+                val best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) } ?: continue
+                // Save under the ORIGINAL stub.id so all Spotify 'sp:' chunks referencing stub.id resolve directly!
+                val mapped = best.copy(trackId = stub.id)
+                persistMatchedTrackLightweight(mapped)
+                best.albumId?.let { albumsToHydrate.add(it) }
+                resolvedIds.add(stub.id)
+                resolvedAny = true
+                batchCount++
+            }
+            if (batchCount > 0 && batchCount % 12 == 0) rebuildModel()
         }
 
-        if (resolvedAny) rebuildModel()
+        // 4. Hydrate partial / stub albums touched by recent plays so they get full tracklists & cover art!
+        val cutoff30d = System.currentTimeMillis() / 1000L - 30L * 86400L
+        for (p in _state.value.model.plays) {
+            if (p.ts < cutoff30d) continue
+            val alId = _state.value.model.tracks[p.trackId]?.albumId ?: continue
+            if (!alId.startsWith("hint:") && albumsMap[alId]?.st != "ok") {
+                albumsToHydrate.add(alId)
+            }
+        }
+        var hydratedAny = false
+        for (alId in albumsToHydrate.take(35)) {
+            if (albumsMap[alId]?.st == "ok") continue
+            val loaded = runCatching { ensureAlbumLoaded(alId) }.getOrDefault(false)
+            if (loaded) hydratedAny = true
+        }
+
+        if (resolvedAny || hydratedAny) rebuildModel()
     }
 
     private suspend fun persistMatchedTrackLightweight(m: MatchedTrackResult) {
@@ -983,20 +1079,55 @@ class SolcoRepository(
             }
         }
         val alId = m.albumId
-        if (!alId.isNullOrBlank() && !albumsMap.containsKey(alId)) {
-            val alArtJson = encodePairs(m.albumArtists)
-            val alTracksJson = buildJsonArray { add(JsonPrimitive(m.trackId)) }.toString()
-            val ae = AlbumEntity(alId, m.albumName ?: m.title, m.albumType, m.albumTotal, m.albumDate, m.albumImg, alArtJson, alTracksJson, "part", 0, now)
-            albumsMap[alId] = ae.toRecord()
-            dao.upsertAlbums(listOf(ae))
-            writeAndSync(
-                "albums", alId,
-                mapOf(
-                    "id" to alId, "name" to ae.name, "type" to ae.type, "total" to ae.total,
-                    "date" to ae.date, "img" to ae.img, "artists" to alArtJson, "tracks" to alTracksJson,
-                    "st" to "part", "tries" to 0
+        if (!alId.isNullOrBlank()) {
+            val curAl = albumsMap[alId]
+            if (curAl == null) {
+                val alArtJson = encodePairs(m.albumArtists)
+                val alTracksJson = buildJsonArray { add(JsonPrimitive(m.trackId)) }.toString()
+                val ae = AlbumEntity(alId, m.albumName ?: m.title, m.albumType, m.albumTotal, m.albumDate, m.albumImg, alArtJson, alTracksJson, "part", 0, now)
+                albumsMap[alId] = ae.toRecord()
+                dao.upsertAlbums(listOf(ae))
+                writeAndSync(
+                    "albums", alId,
+                    mapOf(
+                        "id" to alId, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                        "date" to ae.date, "img" to ae.img, "artists" to alArtJson, "tracks" to alTracksJson,
+                        "st" to "part", "tries" to 0
+                    )
                 )
-            )
+            } else if (curAl.st != "ok") {
+                val existingIds = runCatching {
+                    json.parseToJsonElement(curAl.tracksJson).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
+                }.getOrDefault(emptyList())
+                if (m.trackId !in existingIds) {
+                    val updatedIds = existingIds + m.trackId
+                    val alTracksJson = buildJsonArray { updatedIds.forEach { add(JsonPrimitive(it)) } }.toString()
+                    val bestTotal = maxOf(curAl.total ?: 0, m.albumTotal ?: 0, updatedIds.size)
+                    val ae = AlbumEntity(
+                        id = curAl.id,
+                        name = curAl.name.ifBlank { m.albumName ?: m.title },
+                        type = curAl.type.ifBlank { m.albumType },
+                        total = bestTotal,
+                        date = curAl.date.ifBlank { m.albumDate },
+                        img = curAl.img ?: m.albumImg,
+                        artistsJson = curAl.artistsJson,
+                        tracksJson = alTracksJson,
+                        st = curAl.st,
+                        tries = curAl.tries,
+                        u = now
+                    )
+                    albumsMap[alId] = ae.toRecord()
+                    dao.upsertAlbums(listOf(ae))
+                    writeAndSync(
+                        "albums", alId,
+                        mapOf(
+                            "id" to alId, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                            "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson, "tracks" to alTracksJson,
+                            "st" to ae.st, "tries" to ae.tries
+                        )
+                    )
+                }
+            }
         }
     }
 
@@ -1132,11 +1263,25 @@ class SolcoRepository(
         val existing = albumsMap[albumId]
         if (existing != null && existing.st == "ok" && existing.tracksJson.length > 4) return@withContext true
         val spCfg = _state.value.spotifyConfig
-        val full: FullAlbumResult? = when {
+        var full: FullAlbumResult? = when {
             TextNormalizer.isSpotifyId(albumId) && spCfg.id.isNotBlank() && spCfg.secret.isNotBlank() ->
-                musicApi.getSpotifyAlbum(spCfg, albumId)
-            albumId.startsWith("dz:") -> musicApi.getDeezerAlbum(albumId)
+                runCatching { musicApi.getSpotifyAlbum(spCfg, albumId) }.getOrNull()
+            albumId.startsWith("dz:") -> runCatching { musicApi.getDeezerAlbum(albumId) }.getOrNull()
             else -> null
+        }
+        // Fallback to Deezer if Spotify album API returned null/403 or credentials are absent
+        if (full == null && existing != null && existing.name.isNotBlank() && existing.name != "…") {
+            val resolvedArt = _state.value.model.albums[albumId]?.artists?.firstOrNull()?.second.orEmpty()
+            val dzCands = runCatching { musicApi.searchDeezerTracks(resolvedArt, existing.name, existing.name) }
+                .getOrDefault(emptyList())
+            val dzAlId = dzCands.firstOrNull { cand ->
+                val alClean = TextNormalizer.cleanAlbumTitle(cand.albumName)
+                val exClean = TextNormalizer.cleanAlbumTitle(existing.name)
+                alClean.isNotEmpty() && exClean.isNotEmpty() && (alClean == exClean || alClean.contains(exClean) || exClean.contains(alClean))
+            }?.albumId ?: dzCands.firstOrNull()?.albumId
+            if (dzAlId != null) {
+                full = runCatching { musicApi.getDeezerAlbum(dzAlId) }.getOrNull()
+            }
         }
         if (full != null) {
             persistFullAlbum(full)
