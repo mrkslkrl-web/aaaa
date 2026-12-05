@@ -43,6 +43,11 @@
                 android:value="Continuous background music playback tracking via Android MediaSession" />
         </service>
 
+        <service
+            android:name=".service.SolcoSyncJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver
             android:name=".service.SolcoBootReceiver"
             android:exported="true">

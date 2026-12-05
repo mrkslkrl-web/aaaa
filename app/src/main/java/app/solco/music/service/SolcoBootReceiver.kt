@@ -16,6 +16,7 @@ class SolcoBootReceiver : BroadcastReceiver() {
             action == Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
             SolcoMediaListenerService.requestRebindIfNeeded(context, forceToggle = false)
+            SolcoSyncJobService.schedule(context)
         }
     }
 }

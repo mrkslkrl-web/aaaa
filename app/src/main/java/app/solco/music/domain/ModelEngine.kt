@@ -95,7 +95,7 @@ object ModelEngine {
         else -> 2
     }
 
-    private fun parseArtistsList(artistsJson: String): List<Pair<String?, String>> {
+    fun parseArtistsList(artistsJson: String): List<Pair<String?, String>> {
         if (artistsJson.isBlank() || artistsJson == "[]") return emptyList()
         return runCatching {
             val arr = json.parseToJsonElement(artistsJson).jsonArray
@@ -160,9 +160,22 @@ object ModelEngine {
         }
         for (t in raw.tracks.values) {
             for ((aid, aname) in parseArtistsList(t.artistsJson)) {
-                registerArtist(aid, aname, null, aid != null)
+                if (aid == null && (aname.contains(",") || aname.contains(" & "))) {
+                    TextNormalizer.splitArtistString(aname).forEach { registerArtist(null, it, null, false) }
+                } else {
+                    registerArtist(aid, aname, null, aid != null)
+                }
             }
-            parseTrackHint(t.hintJson)?.an?.let { registerArtist(null, it, null, false) }
+            parseTrackHint(t.hintJson)?.an?.let { rawAn ->
+                TextNormalizer.splitArtistString(rawAn).forEach { registerArtist(null, it, null, false) }
+            }
+            TextNormalizer.extractFeaturingArtists(t.name).forEach { registerArtist(null, it, null, false) }
+        }
+        for (nr in raw.names.values) {
+            if (!nr.tid.isNullOrBlank()) {
+                TextNormalizer.splitArtistString(nr.artist).forEach { registerArtist(null, it, null, false) }
+                TextNormalizer.extractFeaturingArtists(nr.track).forEach { registerArtist(null, it, null, false) }
+            }
         }
         for (al in raw.albums.values) {
             for ((aid, aname) in parseArtistsList(al.artistsJson)) {
@@ -255,35 +268,51 @@ object ModelEngine {
             )
         }
 
-        // Index NameRecords by resolved tid so stub/nameless tracks never display "?" or "…"
-        val nameByTid = HashMap<String, NameRecord>()
+        // Index ALL NameRecords by resolved tid so stub/nameless tracks never display "?" AND keep every featuring artist!
+        val namesByTid = HashMap<String, MutableList<NameRecord>>()
         for (nr in raw.names.values) {
             val tid = nr.tid
-            if (!tid.isNullOrBlank() && nr.track.isNotBlank()) {
-                nameByTid.putIfAbsent(tid, nr)
+            if (!tid.isNullOrBlank() && (nr.track.isNotBlank() || nr.artist.isNotBlank())) {
+                namesByTid.getOrPut(tid) { mutableListOf() }.add(nr)
             }
         }
 
         val tracksMap = LinkedHashMap<String, ResolvedTrack>()
         fun addTrack(t: TrackRecord) {
-            val fallbackName = nameByTid[t.id]
-            val rawPairs = parseArtistsList(t.artistsJson).toMutableList()
+            val linkedNames = namesByTid[t.id].orEmpty()
+            val fallbackName = linkedNames.firstOrNull { it.track.isNotBlank() } ?: linkedNames.firstOrNull()
+            val rawPairs = mutableListOf<Pair<String?, String>>()
+            for ((aid, aname) in parseArtistsList(t.artistsJson)) {
+                if (aid == null && (aname.contains(",") || aname.contains(" & "))) {
+                    TextNormalizer.splitArtistString(aname).forEach { rawPairs.add(null to it) }
+                } else {
+                    rawPairs.add(aid to aname)
+                }
+            }
             val hint = parseTrackHint(t.hintJson)
-            if (rawPairs.isEmpty() && !hint?.an.isNullOrBlank()) {
-                rawPairs.add(null to hint!!.an!!)
-            }
-            if (rawPairs.isEmpty() && !fallbackName?.artist.isNullOrBlank()) {
-                rawPairs.add(null to fallbackName!!.artist)
-            }
-            val resolvedArtists = rawPairs
-                .filter { it.first != null || (it.second.isNotBlank() && it.second != "?" && it.second != "…") }
-                .map(::resolveArtistPair)
-                .distinctBy { it.first }
             val bestTitle = when {
                 t.name.isNotBlank() && t.name != "?" && t.name != "…" -> t.name
                 !fallbackName?.track.isNullOrBlank() -> fallbackName!!.track
                 else -> t.name.ifBlank { "Brano sconosciuto" }
             }
+
+            // Enrich with ALL featuring & collaborating artists from hint, linked NameRecords (Spotishit/ListenBrainz/Last.fm),
+            // and "(feat. ...)" / "(con ...)" annotations in track titles!
+            val extraArtistNames = LinkedHashSet<String>()
+            hint?.an?.let { extraArtistNames.addAll(TextNormalizer.splitArtistString(it)) }
+            for (nr in linkedNames) {
+                extraArtistNames.addAll(TextNormalizer.splitArtistString(nr.artist))
+                extraArtistNames.addAll(TextNormalizer.extractFeaturingArtists(nr.track))
+            }
+            extraArtistNames.addAll(TextNormalizer.extractFeaturingArtists(bestTitle))
+            for (extra in extraArtistNames) {
+                rawPairs.add(null to extra)
+            }
+
+            val resolvedArtists = rawPairs
+                .filter { it.first != null || (it.second.isNotBlank() && it.second != "?" && it.second != "…") }
+                .map(::resolveArtistPair)
+                .distinctBy { it.first }
             tracksMap[t.id] = ResolvedTrack(
                 id = t.id,
                 name = bestTitle,

@@ -478,7 +478,57 @@ class SolcoCoreEnginesTest {
         assertEquals(2, stats.totalPlays)
         assertEquals(2, stats.artist[artId]?.plays)
     }
+
+    @Test
+    fun featuringArtists_extractedCanonicalizedAndCountedForEveryArtist() {
+        // Verify protected artist names stay intact while multi-artist & (feat./con) strings split cleanly
+        assertEquals(listOf("Tyler, The Creator"), TextNormalizer.splitArtistString("Tyler, The Creator"))
+        assertEquals(
+            listOf("Real Talk", "Nuck & CrashX", "IBRAH"),
+            TextNormalizer.splitArtistString("Real Talk, Nuck & CrashX, IBRAH")
+        )
+        assertEquals(
+            listOf("Nerissima Serpe", "Noyz Narcos", "Altea"),
+            TextNormalizer.extractFeaturingArtists("Calma (con Nerissima Serpe, Noyz Narcos, Altea)")
+        )
+        assertEquals(
+            listOf("TONY BOY"),
+            TextNormalizer.extractFeaturingArtists("SINTOMI FEAT TONY BOY")
+        )
+
+        val maceSp = "1111111111111111111111"
+        val noyzSp = "2222222222222222222222"
+        val nerissimaSp = "3333333333333333333333"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(
+                maceSp to ArtistRecord(maceSp, "MACE", "https://img/mace.jpg", "ok"),
+                noyzSp to ArtistRecord(noyzSp, "Noyz Narcos", "https://img/noyz.jpg", "ok"),
+                nerissimaSp to ArtistRecord(nerissimaSp, "Nerissima Serpe", "https://img/ns.jpg", "ok")
+            ),
+            // Deezer track ONLY stored single main artist "MACE", while linked NameRecord has ALL feats!
+            tracks = mapOf(
+                "dz:555" to TrackRecord("dz:555", "Calma", "dz:al1", 210_000L, null, """[["dz:10","MACE"]]""", null, "ok")
+            ),
+            names = mapOf(
+                "n_calma" to NameRecord("n_calma", "k1", "MACE, Nerissima Serpe, Noyz Narcos, Altea", "Calma", "", "dz:555", "ok")
+            ),
+            chunks = mapOf(
+                "sp:2026-12" to ChunkRecord("sp:2026-12", "sp", """[[1700001000,210000,"#n_calma"],[1700002000,210000,"#n_calma"]]""", 2)
+            )
+        )
+
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+
+        // All 4 artists MUST get 2 plays AND map onto their canonical Spotify IDs with ZERO duplicates!
+        assertEquals(2, stats.artist[maceSp]?.plays)
+        assertEquals(2, stats.artist[noyzSp]?.plays)
+        assertEquals(2, stats.artist[nerissimaSp]?.plays)
+        assertTrue(stats.artist.keys.any { model.artists[it]?.name == "Altea" && stats.artist[it]?.plays == 2 })
+        assertEquals(4, stats.artist.size)
+    }
 }
+
 
 
 

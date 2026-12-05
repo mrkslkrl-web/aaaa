@@ -285,8 +285,6 @@ class MusicApiClients(
                 append("https://api.listenbrainz.org/1/user/").append(enc(user)).append("/listens?count=100")
                 if (maxTsCursor != null) {
                     append("&max_ts=").append(maxTsCursor)
-                } else if (minTs > 0L) {
-                    append("&min_ts=").append(minTs)
                 }
             }
             val (code, body) = getListenBrainzJson(url, cfg.token)
@@ -304,7 +302,9 @@ class MusicApiClients(
                 val obj = el as? JsonObject ?: continue
                 val ts = obj["listened_at"]?.jsonPrimitive?.longOrNull ?: continue
                 if (ts < oldestInPage) oldestInPage = ts
-                if (minTs > 0L && ts <= minTs) continue
+                // On page 0 we ALWAYS keep all returned listens (even slightly older offline-queued ones from Melo);
+                // exact deduplication happens in SolcoRepository via "$ts:$nid".
+                if (page > 0 && minTs > 0L && ts <= minTs) continue
                 val meta = obj["track_metadata"] as? JsonObject ?: continue
                 val track = meta["track_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val artist = meta["artist_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
@@ -459,17 +459,18 @@ class MusicApiClients(
         track: String,
         album: String = ""
     ): List<MatchedTrackResult> {
+        val primaryArtist = TextNormalizer.splitArtistString(artist).firstOrNull() ?: artist.trim()
         val cleanTrack = TextNormalizer.stripFeaturing(track)
         val queries = buildList {
-            if (artist.isNotBlank() && track.isNotBlank()) {
-                add("track:\"$cleanTrack\" artist:\"$artist\"")
-                add("$artist $cleanTrack")
+            if (primaryArtist.isNotBlank() && track.isNotBlank()) {
+                add("track:\"$cleanTrack\" artist:\"$primaryArtist\"")
+                add("$primaryArtist $cleanTrack")
             } else {
-                add("$artist $track".trim())
+                add("$primaryArtist $track".trim())
             }
         }.distinct()
 
-        val targetArtist = TextNormalizer.norm(artist)
+        val targetArtist = TextNormalizer.norm(primaryArtist)
         val targetTrack = TextNormalizer.cleanTrackTitle(track)
         val results = LinkedHashMap<String, MatchedTrackResult>()
 
@@ -646,7 +647,7 @@ class MusicApiClients(
         track: String,
         album: String = ""
     ): List<MatchedTrackResult> {
-        val primaryArtist = artist.substringBefore(",").substringBefore(" & ").trim().ifBlank { artist }
+        val primaryArtist = TextNormalizer.splitArtistString(artist).firstOrNull() ?: artist.trim()
         val cleanTrack = TextNormalizer.stripFeaturing(track)
         val cleanAlbum = TextNormalizer.cleanAlbumTitle(album)
         val queries = listOfNotNull(
@@ -669,7 +670,7 @@ class MusicApiClients(
                 val title = o["title"]?.jsonPrimitive?.contentOrNull ?: continue
                 val artObj = o["artist"]?.jsonObject
                 val artId = artObj?.get("id")?.jsonPrimitive?.longOrNull?.let { "dz:$it" } ?: continue
-                val artName = artObj["name"]?.jsonPrimitive?.contentOrNull ?: artist
+                val artName = artObj["name"]?.jsonPrimitive?.contentOrNull ?: primaryArtist
                 val alObj = o["album"]?.jsonObject
                 val alId = alObj?.get("id")?.jsonPrimitive?.longOrNull?.let { "dz:$it" }
                 val alTitle = alObj?.get("title")?.jsonPrimitive?.contentOrNull
@@ -714,13 +715,14 @@ class MusicApiClients(
      * Used for ultra-fast album-first resolution of imported Spotify Extended Streaming History tracks.
      */
     suspend fun searchDeezerAlbumId(artist: String, albumName: String): String? {
+        val primaryArtist = TextNormalizer.splitArtistString(artist).firstOrNull() ?: artist.trim()
         val targetAl = TextNormalizer.cleanAlbumTitle(albumName)
-        val targetArt = TextNormalizer.norm(artist)
+        val targetArt = TextNormalizer.norm(primaryArtist)
         if (targetAl.isEmpty()) return null
 
         val queries = listOfNotNull(
-            if (artist.isNotBlank()) "artist:\"$artist\" album:\"$albumName\"" else null,
-            "$artist $albumName".trim().takeIf { it.isNotBlank() }
+            if (primaryArtist.isNotBlank()) "artist:\"$primaryArtist\" album:\"$albumName\"" else null,
+            "$primaryArtist $albumName".trim().takeIf { it.isNotBlank() }
         ).distinct()
 
         var bestId: String? = null
@@ -847,6 +849,20 @@ class MusicApiClients(
         val artObj = o["artist"]?.jsonObject
         val artId = artObj?.get("id")?.jsonPrimitive?.longOrNull?.let { "dz:$it" } ?: return null
         val artName = artObj["name"]?.jsonPrimitive?.contentOrNull ?: return null
+
+        // Parse ALL contributors (main + every featuring artist!) returned by Deezer /track/{id}
+        val contributors = mutableListOf<Pair<String, String>>()
+        val seenIds = HashSet<String>()
+        if (seenIds.add(artId)) contributors.add(artId to artName)
+        o["contributors"]?.jsonArray?.forEach { cel ->
+            val co = cel as? JsonObject ?: return@forEach
+            val cid = co["id"]?.jsonPrimitive?.longOrNull?.let { "dz:$it" } ?: return@forEach
+            val cname = co["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (cname.isNotBlank() && seenIds.add(cid)) {
+                contributors.add(cid to cname)
+            }
+        }
+
         val alObj = o["album"]?.jsonObject
         val alId = alObj?.get("id")?.jsonPrimitive?.longOrNull?.let { "dz:$it" }
         val alTitle = alObj?.get("title")?.jsonPrimitive?.contentOrNull
@@ -864,7 +880,7 @@ class MusicApiClients(
             albumDate = o["release_date"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             albumImg = alImg,
             albumArtists = listOf(artId to artName),
-            trackArtists = listOf(artId to artName),
+            trackArtists = contributors,
             durMs = durMs,
             isrc = o["isrc"]?.jsonPrimitive?.contentOrNull,
             disc = o["disk_number"]?.jsonPrimitive?.intOrNull ?: 1,

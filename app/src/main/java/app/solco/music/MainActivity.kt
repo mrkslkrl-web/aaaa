@@ -137,11 +137,12 @@ private fun SolcoRoot(vm: SolcoViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Lightweight automatic background poll every 45s while app is open
+    // Lightweight automatic background poll every 15s while app is open (instant ListenBrainz sync!)
     LaunchedEffect(state.phase) {
         if (state.phase != "ready") return@LaunchedEffect
+        vm.syncRecentAuto()
         while (true) {
-            delay(45_000L)
+            delay(15_000L)
             vm.syncRecentAuto()
         }
     }

@@ -103,4 +103,101 @@ object TextNormalizer {
     }
 
     fun syntheticArtistId(name: String): String = "n:" + norm(name)
+
+    private val PROTECTED_ARTISTS = listOf(
+        "Tyler, The Creator",
+        "Earth, Wind & Fire",
+        "Crosby, Stills, Nash & Young",
+        "Crosby, Stills & Nash",
+        "Simon & Garfunkel",
+        "Florence + The Machine",
+        "Nuck & CrashX",
+        "Above & Beyond",
+        "Hall & Oates",
+        "Chase & Status",
+        "Tears for Fears",
+        "Mumford & Sons",
+        "Guns N' Roses",
+        "B.o.B",
+        "Of Monsters and Men",
+        "Belle and Sebastian",
+        "Nick Cave & The Bad Seeds",
+        "Tom Petty & The Heartbreakers",
+        "Kool & The Gang",
+        "Sly & The Family Stone",
+        "Gladys Knight & The Pips",
+        "Huey Lewis & The News",
+        "Bob Marley & The Wailers",
+        "Echo & The Bunnymen",
+        "Ike & Tina Turner",
+        "Brooks & Dunn",
+        "Dan + Shay",
+        "Tegan and Sara",
+        "Angus & Julia Stone",
+        "Daft Punk",
+        "Twenty One Pilots",
+        "Black Country, New Road",
+        "Peter, Paul and Mary",
+        "Emerson, Lake & Palmer",
+        "Blood, Sweat & Tears"
+    )
+
+    private val FEAT_EXTRACT_BRACKET =
+        Regex("[(\\[]\\s*(?:feat\\.?|ft\\.?|featuring|with|con)\\s+([^)\\]]+)[)\\]]", RegexOption.IGNORE_CASE)
+    private val FEAT_EXTRACT_INLINE =
+        Regex("(?:^|\\s|[-–—])\\s*(?:feat\\.?|ft\\.?|featuring)\\s+(.+)$", RegexOption.IGNORE_CASE)
+    private val ARTIST_SPLIT_REGEX =
+        Regex("\\s*(?:,|;|\\s+&\\s+|\\s+feat\\.?\\s+|\\s+ft\\.?\\s+|\\s+featuring\\s+|\\s+con\\s+|\\s+with\\s+|\\s+x\\s+)\\s*", RegexOption.IGNORE_CASE)
+
+    /**
+     * Splits a multi-artist string (e.g. "MACE, Nerissima Serpe, Noyz Narcos, Altea" or "Pitta & Macello")
+     * into individual artist names while preserving protected names like "Tyler, The Creator" or "Nuck & CrashX".
+     */
+    fun splitArtistString(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        var work = raw.trim()
+        val placeholders = LinkedHashMap<String, String>()
+        PROTECTED_ARTISTS.forEachIndexed { idx, name ->
+            val rx = Regex(Regex.escape(name), RegexOption.IGNORE_CASE)
+            if (rx.containsMatchIn(work)) {
+                val ph = "__SOLCO_ART_${idx}__"
+                placeholders[ph] = name
+                work = rx.replace(work, ph)
+            }
+        }
+        return ARTIST_SPLIT_REGEX.split(work)
+            .map { part ->
+                var restored = part.trim().trimEnd('.').trim()
+                for ((ph, orig) in placeholders) {
+                    restored = restored.replace(ph, orig)
+                }
+                restored.trim()
+            }
+            .filter { it.isNotBlank() && it != "?" && it != "…" && it != "..." }
+            .distinctBy { norm(it) }
+    }
+
+    /**
+     * Extracts featuring / collaborating artist names from track titles like:
+     * "023 + Bonus Verse (feat. IBRAH)", "Calma (con Nerissima Serpe, Noyz Narcos, Altea)",
+     * "SINTOMI FEAT TONY BOY", "6itch remix - feat. Nitro".
+     */
+    fun extractFeaturingArtists(trackTitle: String?): List<String> {
+        if (trackTitle.isNullOrBlank()) return emptyList()
+        val out = mutableListOf<String>()
+        for (m in FEAT_EXTRACT_BRACKET.findAll(trackTitle)) {
+            val inner = m.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (inner.isNotBlank()) out.addAll(splitArtistString(inner))
+        }
+        if (out.isEmpty()) {
+            val noBrackets = EDITION_BRACKET_REGEX.replace(trackTitle, "")
+            FEAT_EXTRACT_INLINE.find(noBrackets)?.groupValues?.getOrNull(1)?.let { tail ->
+                // Strip trailing edition tags like "- Remix" if any
+                val cleanTail = EDITION_DASH_REGEX.replace(tail, "").trim()
+                if (cleanTail.isNotBlank()) out.addAll(splitArtistString(cleanTail))
+            }
+        }
+        return out.distinctBy { norm(it) }
+    }
 }
+

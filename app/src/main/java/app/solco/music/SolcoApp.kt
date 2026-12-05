@@ -2,6 +2,7 @@ package app.solco.music
 
 import android.app.Application
 import app.solco.music.service.SolcoMediaListenerService
+import app.solco.music.service.SolcoSyncJobService
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
@@ -12,6 +13,7 @@ class SolcoApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         SolcoMediaListenerService.requestRebindIfNeeded(this, forceToggle = false)
+        SolcoSyncJobService.schedule(this)
     }
 
     override fun newImageLoader(): ImageLoader {
