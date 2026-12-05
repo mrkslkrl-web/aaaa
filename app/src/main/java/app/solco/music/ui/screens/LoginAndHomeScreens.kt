@@ -539,12 +539,12 @@ fun HomeScreen(
                 )
             }
         }
-        if (state.lastFmConfig.user.isBlank() || state.lastFmConfig.key.isBlank()) {
+        if (state.listenBrainzConfig.user.isBlank()) {
             item {
                 ActionNoticeBanner(
                     icon = Icons.Rounded.Settings,
-                    text = "Collega Last.fm (facoltativo) per sincronizzare anche altri dispositivi",
-                    tint = SolcoColors.AccentAmber,
+                    text = "Collega ListenBrainz (100% gratis, perfetto con Melo) per sincronizzare ogni ascolto senza skip",
+                    tint = SolcoColors.AccentCyan,
                     onClick = { onNavigate("settings") }
                 )
             }

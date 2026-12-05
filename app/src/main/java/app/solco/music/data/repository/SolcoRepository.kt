@@ -103,13 +103,24 @@ data class SolcoUiSnapshot(
         get() = kv["cfg.lastfm"]?.vJson?.let { runCatching { json.decodeFromString<LastFmConfig>(it) }.getOrNull() }
             ?: LastFmConfig()
 
+    val listenBrainzConfig: app.solco.music.data.model.ListenBrainzConfig
+        get() = kv["cfg.lb"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzConfig>(it) }.getOrNull() }
+            ?: app.solco.music.data.model.ListenBrainzConfig()
+
     val spotifyConfig: SpotifyConfig
         get() = kv["cfg.spotify"]?.vJson?.let { runCatching { json.decodeFromString<SpotifyConfig>(it) }.getOrNull() }
             ?: SpotifyConfig()
 
     val nowPlaying: NowPlaying?
         get() = localNowPlaying
+            ?: kv["lb.now"]?.vJson?.let { runCatching { json.decodeFromString<NowPlaying>(it) }.getOrNull() }
             ?: kv["lfm.now"]?.vJson?.let { runCatching { json.decodeFromString<NowPlaying>(it) }.getOrNull() }
+
+    val listenBrainzProfile: app.solco.music.data.model.ListenBrainzProfile?
+        get() = kv["lb.profile"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzProfile>(it) }.getOrNull() }
+
+    val listenBrainzStatus: app.solco.music.data.model.ListenBrainzSyncStatus?
+        get() = kv["lb.status"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzSyncStatus>(it) }.getOrNull() }
 
     val lastFmProfile: LastFmProfile?
         get() = kv["lfm.profile"]?.vJson?.let { runCatching { json.decodeFromString<LastFmProfile>(it) }.getOrNull() }
@@ -286,6 +297,22 @@ class SolcoRepository(
                 flushOutbox()
                 pullAllFromFirestore()
                 rebuildModel()
+                // Sync ListenBrainz if configured (100% free & native with Melo!)
+                val lbCfg = _state.value.listenBrainzConfig
+                if (lbCfg.user.isNotBlank()) {
+                    runCatching { syncListenBrainz(lbCfg, maxPages = 15) }.onFailure { err ->
+                        runCatching {
+                            putKv(
+                                "lb.status",
+                                json.encodeToString(
+                                    app.solco.music.data.model.ListenBrainzSyncStatus(
+                                        ok = false, at = System.currentTimeMillis(), added = 0, error = err.message
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
                 // Sync Last.fm if configured (isolated so a Last.fm server outage never breaks Solco sync!)
                 val lfmCfg = _state.value.lastFmConfig
                 if (lfmCfg.user.isNotBlank() && lfmCfg.key.isNotBlank()) {
@@ -308,13 +335,13 @@ class SolcoRepository(
             }
         }
         if (runMatcher) {
-            runSmartMatcher(maxItems = 80)
+            runSmartMatcher(maxItems = 150)
             refreshArtistImages(force = false)
         }
     }
 
     /**
-     * Lightweight automatic refresh of Last.fm (Now Playing + newest recent scrobbles)
+     * Lightweight automatic refresh of ListenBrainz & Last.fm (Now Playing + newest recent scrobbles)
      * plus local direct MediaSession scrobbles & instant matcher for any brand-new tracks.
      */
     suspend fun syncLastFmQuick() = withContext(Dispatchers.IO) {
@@ -323,8 +350,12 @@ class SolcoRepository(
         ingestLocalScrobblesFromDb(runMatcher = false, flushCloud = true)
 
         if (firebase.currentSession() == null) return@withContext
+        val lbCfg = _state.value.listenBrainzConfig
         val lfmCfg = _state.value.lastFmConfig
-        if (lfmCfg.user.isBlank() || lfmCfg.key.isBlank()) {
+        val hasLb = lbCfg.user.isNotBlank()
+        val hasLfm = lfmCfg.user.isNotBlank() && lfmCfg.key.isNotBlank()
+
+        if (!hasLb && !hasLfm) {
             if (_state.value.model.unresolved.isNotEmpty()) runSmartMatcher(maxItems = 150)
             return@withContext
         }
@@ -332,14 +363,20 @@ class SolcoRepository(
 
         var hasNewUnresolved = false
         syncMutex.withLock {
-            try {
-                val beforeUnresolved = _state.value.model.unresolved.size
-                syncLastFm(lfmCfg, maxPages = 2)
-                _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
-                hasNewUnresolved = _state.value.model.unresolved.size > beforeUnresolved
-            } catch (_: Exception) {
-                // Silent background poll; manual sync surfaces errors
+            val beforeUnresolved = _state.value.model.unresolved.size
+            if (hasLb) {
+                runCatching {
+                    syncListenBrainz(lbCfg, maxPages = 3)
+                    _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
+                }
             }
+            if (hasLfm) {
+                runCatching {
+                    syncLastFm(lfmCfg, maxPages = 2)
+                    _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
+                }
+            }
+            hasNewUnresolved = _state.value.model.unresolved.size > beforeUnresolved
         }
         if (hasNewUnresolved || _state.value.model.unresolved.isNotEmpty()) {
             runSmartMatcher(maxItems = 150)
@@ -420,7 +457,12 @@ class SolcoRepository(
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
                         val u = (d["u"] as? Long) ?: 0L
                         if (u > maxU) maxU = u
-                        val src = (d["src"] as? String) ?: if (id.startsWith("sp")) "sp" else "lfm"
+                        val src = (d["src"] as? String) ?: when {
+                            id.startsWith("sp") -> "sp"
+                            id.startsWith("loc:") -> "loc"
+                            id.startsWith("lb:") -> "lb"
+                            else -> "lfm"
+                        }
                         val dataStr = (d["data"] as? String) ?: anyToJsonString(d["data"])
                         val n = (d["n"] as? Number)?.toInt() ?: 0
                         ChunkEntity(id, src, dataStr, n, u).also { chunksMap[id] = it.toRecord() }
@@ -595,6 +637,24 @@ class SolcoRepository(
     suspend fun disconnectLastFm() = withContext(Dispatchers.IO) {
         putKv("cfg.lastfm", json.encodeToString(LastFmConfig("", "")))
         putKv("lfm.now", "null")
+    }
+
+    suspend fun saveListenBrainzConfig(user: String, token: String): app.solco.music.data.model.ListenBrainzProfile =
+        withContext(Dispatchers.IO) {
+            val prevUser = _state.value.listenBrainzConfig.user.trim()
+            val cfg = app.solco.music.data.model.ListenBrainzConfig(user.trim(), token.trim())
+            val profile = musicApi.getListenBrainzProfile(cfg)
+            putKv("cfg.lb", json.encodeToString(cfg))
+            putKv("lb.profile", json.encodeToString(profile))
+            if (prevUser.isNotBlank() && !prevUser.equals(cfg.user, ignoreCase = true)) {
+                putKv("lb.state", json.encodeToString(app.solco.music.data.model.ListenBrainzState(0L)))
+            }
+            profile
+        }
+
+    suspend fun disconnectListenBrainz() = withContext(Dispatchers.IO) {
+        putKv("cfg.lb", json.encodeToString(app.solco.music.data.model.ListenBrainzConfig("", "")))
+        putKv("lb.now", "null")
     }
 
     suspend fun saveSpotifyConfig(id: String, secret: String): String? = withContext(Dispatchers.IO) {
@@ -866,6 +926,102 @@ class SolcoRepository(
         }
     }
 
+    // ==================== LISTENBRAINZ SCROBBLE SYNC (100% Free — ideal with Melo!) ====================
+
+    private suspend fun syncListenBrainz(cfg: app.solco.music.data.model.ListenBrainzConfig, maxPages: Int = 10) {
+        val nowPlaying = runCatching { musicApi.getListenBrainzPlayingNow(cfg) }.getOrNull()
+        if (nowPlaying != null || kvMap["lb.now"]?.vJson != "null") {
+            putKv("lb.now", if (nowPlaying != null) json.encodeToString(nowPlaying) else "null")
+        }
+
+        val stateRec = kvMap["lb.state"]?.vJson?.let {
+            runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzState>(it) }.getOrNull()
+        } ?: app.solco.music.data.model.ListenBrainzState(0L)
+
+        val minTs = if (stateRec.last > 10L) stateRec.last - 10L else 0L
+        val listens = musicApi.getListenBrainzListens(cfg, minTs = minTs, maxPages = maxPages)
+
+        var lastTs = stateRec.last
+        var addedTotal = 0
+        val newNames = mutableListOf<NameEntity>()
+        val monthBuckets = LinkedHashMap<String, MutableList<Pair<Long, String>>>()
+
+        for (sc in listens) {
+            val nk = TextNormalizer.nameKey(sc.artist, sc.track, sc.album)
+            val nid = TextNormalizer.nameIdHash(nk)
+            if (!namesMap.containsKey(nid)) {
+                val ne = NameEntity(nid, nk, sc.artist, sc.track, sc.album, null, "new", 0, 0L, System.currentTimeMillis())
+                namesMap[nid] = ne.toRecord()
+                newNames.add(ne)
+            }
+            val ym = Instant.ofEpochSecond(sc.uts).atZone(ZoneId.of("UTC")).format(DateTimeFormatter.ofPattern("yyyy-MM"))
+            monthBuckets.getOrPut(ym) { mutableListOf() }.add(sc.uts to nid)
+            if (sc.uts > lastTs) lastTs = sc.uts
+        }
+
+        if (newNames.isNotEmpty()) {
+            dao.upsertNames(newNames)
+            runCatching {
+                firebase.batchSetDocuments("names", newNames.map { ne ->
+                    ne.id to mapOf(
+                        "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
+                        "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
+                    )
+                })
+            }
+        }
+
+        for ((ym, entries) in monthBuckets) {
+            val chunkId = "lb:$ym"
+            val existingArr = chunksMap[chunkId]?.dataJson?.let {
+                runCatching { json.parseToJsonElement(it).jsonArray }.getOrNull()
+            } ?: JsonArray(emptyList())
+            val seen = HashSet<String>()
+            val merged = mutableListOf<Pair<Long, String>>()
+            for (el in existingArr) {
+                val pair = el.jsonArray
+                val ts = pair.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                val nid = pair.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+                if (seen.add("$ts:$nid")) merged.add(ts to nid)
+            }
+            var addedChunk = 0
+            for (e in entries) {
+                if (seen.add("${e.first}:${e.second}")) {
+                    merged.add(e)
+                    addedChunk++
+                }
+            }
+            if (addedChunk > 0) {
+                merged.sortBy { it.first }
+                val dataStr = buildJsonArray {
+                    for ((ts, nid) in merged) {
+                        add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(nid)) })
+                    }
+                }.toString()
+                val ce = ChunkEntity(chunkId, "lb", dataStr, merged.size, System.currentTimeMillis())
+                chunksMap[chunkId] = ce.toRecord()
+                dao.upsertChunks(listOf(ce))
+                writeAndSync("chunks", chunkId, mapOf("id" to chunkId, "src" to "lb", "data" to dataStr, "n" to merged.size))
+                addedTotal += addedChunk
+            }
+        }
+
+        if (lastTs > stateRec.last) {
+            putKv("lb.state", json.encodeToString(app.solco.music.data.model.ListenBrainzState(lastTs)))
+        }
+        putKv(
+            "lb.status",
+            json.encodeToString(
+                app.solco.music.data.model.ListenBrainzSyncStatus(
+                    ok = true, at = System.currentTimeMillis(), added = addedTotal
+                )
+            )
+        )
+        if (addedTotal > 0 || newNames.isNotEmpty()) {
+            rebuildModel()
+        }
+    }
+
     // ==================== MULTI-SOURCE SMART TRACK MATCHER ====================
 
     suspend fun runSmartMatcher(maxItems: Int = 80) = withContext(Dispatchers.IO) {
@@ -894,7 +1050,8 @@ class SolcoRepository(
             try {
                 unresolvedList.forEachIndexed { idx, entry ->
                     _state.update { it.copy(matchProgress = "Brani ${idx + 1}/${unresolvedList.size}") }
-                    val aNorm = TextNormalizer.norm(entry.artist)
+                    val primaryArtist = entry.artist.substringBefore(",").substringBefore(" & ").trim().ifBlank { entry.artist }
+                    val aNorm = TextNormalizer.norm(primaryArtist)
                     val tClean = TextNormalizer.cleanTrackTitle(entry.track)
 
                     // 1. Instant local catalog match (zero network calls!)

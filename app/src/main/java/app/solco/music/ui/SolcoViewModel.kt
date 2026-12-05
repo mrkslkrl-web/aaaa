@@ -225,6 +225,25 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun searchCandidates(artist: String, track: String, album: String): List<MatchedTrackResult> =
         repo.searchTrackCandidates(artist, track, album)
 
+    fun saveListenBrainz(user: String, token: String, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            runCatching { repo.saveListenBrainzConfig(user, token) }
+                .onSuccess {
+                    onDone(null)
+                    showToast("ListenBrainz collegato (${it.name} · ${it.playcount} ascolti)")
+                    repo.syncAll(runMatcher = true)
+                }
+                .onFailure { onDone(it.message ?: "Errore ListenBrainz") }
+        }
+    }
+
+    fun disconnectListenBrainz() {
+        viewModelScope.launch {
+            repo.disconnectListenBrainz()
+            showToast("ListenBrainz scollegato (tutti gli ascolti passati restano salvati)")
+        }
+    }
+
     fun saveLastFm(user: String, key: String, onDone: (String?) -> Unit) {
         viewModelScope.launch {
             runCatching { repo.saveLastFmConfig(user, key) }
@@ -270,9 +289,8 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { repo.importSpotifyFiles(uris) }
                 .onSuccess { summary ->
                     onDone(summary, null)
-                    showToast("Importati ${summary.keptPlays} ascolti! Aggiorno brani e album…")
-                    repo.resolveStubTracksAndArtists()
-                    repo.runSmartMatcher(maxItems = 120)
+                    showToast("Importati ${summary.keptPlays} ascolti! Collego brani e album…")
+                    repo.runSmartMatcher(maxItems = 500)
                 }
                 .onFailure { onDone(null, it.message ?: "Errore importazione") }
         }

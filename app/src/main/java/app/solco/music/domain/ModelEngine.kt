@@ -497,14 +497,14 @@ object ModelEngine {
             }
         }
 
-        // 5. Parse play chunks (Spotify + Last.fm + Direct Android MediaSession 'loc') & unresolved names
+        // 5. Parse play chunks (Spotify + Last.fm + ListenBrainz 'lb' + Direct Android MediaSession 'loc') & unresolved names
         val spChunks = mutableListOf<ChunkRecord>()
         val lfmChunks = mutableListOf<ChunkRecord>()
         val locChunks = mutableListOf<ChunkRecord>()
         for (c in raw.chunks.values) {
             when {
                 c.src == "sp" -> spChunks.add(c)
-                c.src == "loc" || c.id.startsWith("loc:") -> locChunks.add(c)
+                c.src == "loc" || c.id.startsWith("loc:") || c.src == "lb" || c.id.startsWith("lb:") -> locChunks.add(c)
                 else -> lfmChunks.add(c)
             }
         }

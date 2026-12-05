@@ -164,6 +164,31 @@ data class LastFmSyncStatus(
 )
 
 @Serializable
+data class ListenBrainzConfig(
+    val user: String = "",
+    val token: String = ""
+)
+
+@Serializable
+data class ListenBrainzProfile(
+    val name: String = "",
+    val playcount: Long = 0L
+)
+
+@Serializable
+data class ListenBrainzState(
+    val last: Long = 0L
+)
+
+@Serializable
+data class ListenBrainzSyncStatus(
+    val ok: Boolean = true,
+    val at: Long = 0L,
+    val added: Int = 0,
+    val error: String? = null
+)
+
+@Serializable
 data class GoalRule(
     val start: String = "",
     val per: Int = 1

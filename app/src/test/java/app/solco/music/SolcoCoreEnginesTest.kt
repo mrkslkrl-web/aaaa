@@ -454,6 +454,31 @@ class SolcoCoreEnginesTest {
         assertEquals(4, newAlbumEntry?.value?.totalPlays)
         assertTrue((model.albums[newAlbumEntry!!.key]?.total ?: 0) >= ModelEngine.ALBUM_MIN_TRACKS)
     }
+
+    @Test
+    fun listenBrainzChunks_countedAndDeduplicatedAgainstSpotifyAndDirect() {
+        val artId = "1234567890123456789012"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(artId to ArtistRecord(artId, "18K", null, "ok")),
+            tracks = mapOf(
+                "dz:777" to TrackRecord("dz:777", "Cuore", "dz:al1", 180_000L, null, """[["$artId","18K"]]""", null, "ok")
+            ),
+            names = mapOf(
+                "n_cuore" to NameRecord("n_cuore", "k1", "18K", "Cuore", "", "dz:777", "ok")
+            ),
+            chunks = mapOf(
+                // Play 1 from ListenBrainz at t=1700001000
+                "lb:2026-12" to ChunkRecord("lb:2026-12", "lb", """[[1700001000,"n_cuore"],[1700002000,"n_cuore"]]""", 2),
+                // Duplicate from Direct Tracking at t=1700001015 (within 300s -> MUST be deduplicated!)
+                "loc:2026-12" to ChunkRecord("loc:2026-12", "loc", """[[1700001015,"n_cuore"]]""", 1)
+            )
+        )
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+        assertEquals(2, stats.totalPlays)
+        assertEquals(2, stats.artist[artId]?.plays)
+    }
 }
+
 
 

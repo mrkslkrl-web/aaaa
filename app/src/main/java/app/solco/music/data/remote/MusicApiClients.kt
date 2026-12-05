@@ -205,6 +205,126 @@ class MusicApiClients(
         RecentTracksPage(totalPages, nowPlaying, scrobbles)
     }
 
+    // ==================== LISTENBRAINZ (100% Free & Open — ideal with Melo!) ====================
+
+    private suspend fun getListenBrainzJson(url: String, token: String = ""): Pair<Int, String> = withContext(Dispatchers.IO) {
+        var lastCode = 0
+        var lastBody = ""
+        for (attempt in 0 until 3) {
+            val res = runCatching {
+                val rb = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", "SolcoAndroid/2.6")
+                    .get()
+                if (token.isNotBlank()) rb.header("Authorization", "Token ${token.trim()}")
+                http.newCall(rb.build()).execute().use { r ->
+                    r.code to (r.body?.string().orEmpty())
+                }
+            }.getOrNull()
+            if (res != null) {
+                lastCode = res.first
+                lastBody = res.second
+                if (lastCode in 200..299 || lastCode in 400..404) return@withContext res
+            }
+            if (attempt < 2) delay(1_200L * (attempt + 1))
+        }
+        lastCode to lastBody
+    }
+
+    suspend fun getListenBrainzProfile(cfg: app.solco.music.data.model.ListenBrainzConfig): app.solco.music.data.model.ListenBrainzProfile =
+        withContext(Dispatchers.IO) {
+            val user = cfg.user.trim()
+            if (user.isBlank()) throw IllegalStateException("Inserisci il tuo username ListenBrainz")
+            val url = "https://api.listenbrainz.org/1/user/${enc(user)}/listen-count"
+            val (code, body) = getListenBrainzJson(url, cfg.token)
+            if (code == 404) throw IllegalStateException("Utente ListenBrainz \"$user\" non trovato")
+            if (code !in 200..299 || body.isBlank()) {
+                val errMsg = runCatching {
+                    json.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                throw IllegalStateException(errMsg ?: "ListenBrainz HTTP $code")
+            }
+            val root = json.parseToJsonElement(body).jsonObject
+            val count = root["payload"]?.jsonObject?.get("count")?.jsonPrimitive?.longOrNull ?: 0L
+            app.solco.music.data.model.ListenBrainzProfile(name = user, playcount = count)
+        }
+
+    suspend fun getListenBrainzPlayingNow(cfg: app.solco.music.data.model.ListenBrainzConfig): NowPlaying? =
+        withContext(Dispatchers.IO) {
+            val user = cfg.user.trim()
+            if (user.isBlank()) return@withContext null
+            val url = "https://api.listenbrainz.org/1/user/${enc(user)}/playing-now"
+            val (code, body) = getListenBrainzJson(url, cfg.token)
+            if (code !in 200..299 || body.isBlank()) return@withContext null
+            val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return@withContext null
+            val listens = root["payload"]?.jsonObject?.get("listens")?.jsonArray ?: return@withContext null
+            val first = listens.firstOrNull() as? JsonObject ?: return@withContext null
+            val meta = first["track_metadata"] as? JsonObject ?: return@withContext null
+            val track = meta["track_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val artist = meta["artist_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val album = meta["release_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (track.isBlank() || artist.isBlank()) return@withContext null
+            NowPlaying(artist = artist, track = track, album = album, img = null, at = System.currentTimeMillis())
+        }
+
+    /**
+     * Fetches listens from ListenBrainz newer than `minTs` (exclusive), paginating cleanly up to `maxPages`.
+     */
+    suspend fun getListenBrainzListens(
+        cfg: app.solco.music.data.model.ListenBrainzConfig,
+        minTs: Long = 0L,
+        maxPages: Int = 10
+    ): List<ScrobbleItem> = withContext(Dispatchers.IO) {
+        val user = cfg.user.trim()
+        if (user.isBlank()) return@withContext emptyList()
+        val out = mutableListOf<ScrobbleItem>()
+        var maxTsCursor: Long? = null
+
+        for (page in 0 until maxPages) {
+            val url = buildString {
+                append("https://api.listenbrainz.org/1/user/").append(enc(user)).append("/listens?count=100")
+                if (maxTsCursor != null) {
+                    append("&max_ts=").append(maxTsCursor)
+                } else if (minTs > 0L) {
+                    append("&min_ts=").append(minTs)
+                }
+            }
+            val (code, body) = getListenBrainzJson(url, cfg.token)
+            if (code !in 200..299 || body.isBlank()) {
+                if (page == 0) throw IllegalStateException("ListenBrainz HTTP $code")
+                break
+            }
+            val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: break
+            val listens = root["payload"]?.jsonObject?.get("listens")?.jsonArray ?: break
+            if (listens.isEmpty()) break
+
+            var oldestInPage = Long.MAX_VALUE
+            var addedInPage = 0
+            for (el in listens) {
+                val obj = el as? JsonObject ?: continue
+                val ts = obj["listened_at"]?.jsonPrimitive?.longOrNull ?: continue
+                if (ts < oldestInPage) oldestInPage = ts
+                if (minTs > 0L && ts <= minTs) continue
+                val meta = obj["track_metadata"] as? JsonObject ?: continue
+                val track = meta["track_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val artist = meta["artist_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val album = meta["release_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (track.isNotBlank() && artist.isNotBlank()) {
+                    out.add(ScrobbleItem(uts = ts, artist = artist, track = track, album = album))
+                    addedInPage++
+                }
+            }
+            if (listens.size < 100 || oldestInPage == Long.MAX_VALUE || (minTs > 0L && oldestInPage <= minTs)) {
+                break
+            }
+            maxTsCursor = oldestInPage
+            if (addedInPage == 0) break
+            delay(180L)
+        }
+        out.sortBy { it.uts }
+        out
+    }
+
     // ==================== SPOTIFY ====================
 
     private suspend fun getSpotifyToken(cfg: SpotifyConfig): String = spTokenMutex.withLock {
@@ -526,16 +646,17 @@ class MusicApiClients(
         track: String,
         album: String = ""
     ): List<MatchedTrackResult> {
+        val primaryArtist = artist.substringBefore(",").substringBefore(" & ").trim().ifBlank { artist }
         val cleanTrack = TextNormalizer.stripFeaturing(track)
         val cleanAlbum = TextNormalizer.cleanAlbumTitle(album)
         val queries = listOfNotNull(
-            if (artist.isNotBlank() && cleanAlbum.isNotBlank() && cleanTrack.isNotBlank())
-                "artist:\"$artist\" album:\"$album\" track:\"$cleanTrack\"" else null,
-            if (artist.isNotBlank() && cleanTrack.isNotBlank()) "artist:\"$artist\" track:\"$cleanTrack\"" else null,
-            "$artist $cleanTrack".trim().takeIf { it.isNotBlank() }
+            if (primaryArtist.isNotBlank() && cleanAlbum.isNotBlank() && cleanTrack.isNotBlank())
+                "artist:\"$primaryArtist\" album:\"$album\" track:\"$cleanTrack\"" else null,
+            if (primaryArtist.isNotBlank() && cleanTrack.isNotBlank()) "artist:\"$primaryArtist\" track:\"$cleanTrack\"" else null,
+            "$primaryArtist $cleanTrack".trim().takeIf { it.isNotBlank() }
         ).distinct()
 
-        val targetArtist = TextNormalizer.norm(artist)
+        val targetArtist = TextNormalizer.norm(primaryArtist)
         val targetTrack = TextNormalizer.cleanTrackTitle(track)
         val results = LinkedHashMap<String, MatchedTrackResult>()
 

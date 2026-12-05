@@ -862,9 +862,17 @@ fun SettingsScreen(
     vm: SolcoViewModel,
     onBack: () -> Unit
 ) {
+    val lb = state.listenBrainzConfig
+    val lbProfile = state.listenBrainzProfile
+    val lbStatus = state.listenBrainzStatus
     val lfm = state.lastFmConfig
     val sp = state.spotifyConfig
     val goals = state.goalsConfig
+
+    var lbUser by remember(lb) { mutableStateOf(lb.user) }
+    var lbToken by remember(lb) { mutableStateOf(lb.token) }
+    var lbBusy by remember { mutableStateOf(false) }
+    var lbErr by remember { mutableStateOf<String?>(null) }
 
     var lfmUser by remember(lfm) { mutableStateOf(lfm.user) }
     var lfmKey by remember(lfm) { mutableStateOf(lfm.key) }
@@ -933,6 +941,91 @@ fun SettingsScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro") }
                 Text("Impostazioni", style = MaterialTheme.typography.headlineMedium)
+            }
+        }
+
+        // ListenBrainz (100% Free, Native Offline-Queue Sync with Melo!)
+        item {
+            val lbConnected = lb.user.isNotBlank()
+            GlassCard(
+                glowBorder = true,
+                accentColor = if (lbConnected) SolcoColors.AccentMint else SolcoColors.AccentCyan
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text("ListenBrainz (Consigliato · Melo)", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            text = when {
+                                lbConnected -> "CONNESSO · ${lb.user}" + (lbProfile?.let { " (${formatInt(it.playcount.toInt())} ascolti)" } ?: "")
+                                else -> "100% GRATIS · NESSUN SKIP · CODA OFFLINE"
+                            },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = if (lbConnected) SolcoColors.AccentMint else SolcoColors.AccentCyan
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "Collega ListenBrainz su Melo (con il tuo User Token da listenbrainz.org/settings) e inserisci qui sotto il tuo username: Solco sincronizzerà ogni ascolto e \"In ascolto ora\" gratis, senza skip e senza dipendere dal background Android.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                lbStatus?.error?.let { errTxt ->
+                    if (!lbStatus.ok) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Ultimo sync: $errTxt", color = SolcoColors.AccentAmber, fontSize = 11.sp)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = lbUser,
+                    onValueChange = { lbUser = it },
+                    label = { Text("Username ListenBrainz") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = lbToken,
+                    onValueChange = { lbToken = it },
+                    label = { Text("User Token (facoltativo)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                lbErr?.let { Text(it, color = SolcoColors.AccentCoral, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        lbBusy = true; lbErr = null
+                        vm.saveListenBrainz(lbUser, lbToken) { err -> lbErr = err; lbBusy = false }
+                    },
+                    enabled = !lbBusy,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentCyan)
+                ) {
+                    Text(
+                        if (lbBusy) "Verifica…" else "Salva & Sincronizza ListenBrainz",
+                        color = Color(0xFF06060B),
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+                if (lbConnected) {
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(
+                        onClick = {
+                            lbUser = ""; lbToken = ""; lbErr = null
+                            vm.disconnectListenBrainz()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Scollega ListenBrainz", color = SolcoColors.TextSecondary, fontSize = 12.sp)
+                    }
+                }
             }
         }
 
