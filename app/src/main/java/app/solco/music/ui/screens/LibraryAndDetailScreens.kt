@@ -37,11 +37,13 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -1012,6 +1014,7 @@ fun AlbumDetailScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TrackDetailScreen(
     songId: String,
@@ -1025,12 +1028,14 @@ fun TrackDetailScreen(
     val stat = state.statsAll.song[canonSongId]
     val review = state.reviews["track:$canonSongId"]?.takeIf { it.del == 0 }
     var showReviewSheet by remember { mutableStateOf(false) }
+    var showEditLocalSheet by remember { mutableStateOf(false) }
 
     if (song == null) {
         EmptyPlaceholder(Icons.Rounded.MusicNote, "Brano non trovato", "Questo brano non è più presente.", "Indietro", onBack)
         return
     }
 
+    val localTrackId = remember(song) { song.versions.firstOrNull { it.startsWith("loc_tr:") } }
     val monthly = remember(state.model, song) {
         ModelEngine.monthlyActivity(state.model, song.versions.toSet(), 12)
     }
@@ -1053,8 +1058,24 @@ fun TrackDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 CoverArt(url = song.img, name = song.title, size = 148.dp, glow = true)
-                Text(song.title, style = MaterialTheme.typography.headlineMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (localTrackId != null) {
+                    Text(
+                        "FILE LOCALE / INEDITO",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = SolcoColors.AccentMint,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(SolcoColors.AccentMint.copy(alpha = 0.14f))
+                            .border(1.dp, SolcoColors.AccentMint.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+                Text(song.title, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     song.artists.forEach { (aid, aname) ->
                         Text(
                             text = aname,
@@ -1072,13 +1093,22 @@ fun TrackDetailScreen(
                     val (ds, dm) = RatingEngine.displayScore(it, true)
                     ScoreBadge(score = ds, mood = dm, large = true)
                 }
-                Button(
-                    onClick = { showReviewSheet = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentPink)
-                ) {
-                    Icon(Icons.Rounded.RateReview, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (review != null) "Modifica recensione" else "Recensisci brano", color = Color.White, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { showReviewSheet = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentPink)
+                    ) {
+                        Icon(Icons.Rounded.RateReview, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (review != null) "Modifica recensione" else "Recensisci brano", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                    if (localTrackId != null) {
+                        OutlinedButton(onClick = { showEditLocalSheet = true }) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, tint = SolcoColors.AccentMint, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Modifica", color = SolcoColors.AccentMint, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
         }
@@ -1114,6 +1144,34 @@ fun TrackDetailScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (showEditLocalSheet && localTrackId != null) {
+        val currentAlbumName = song.albums.firstOrNull()?.let { state.model.albums[it]?.name }.orEmpty()
+        ModalBottomSheet(
+            onDismissRequest = { showEditLocalSheet = false },
+            containerColor = SolcoColors.BgSurface
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Modifica brano locale", style = MaterialTheme.typography.titleLarge)
+                LocalTrackEditorForm(
+                    state = state,
+                    initialTitle = song.title,
+                    initialArtists = song.artists.joinToString(", ") { it.second },
+                    initialAlbum = currentAlbumName,
+                    initialDurationMs = if (song.dur > 0L) song.dur else 180_000L,
+                    confirmLabel = "Aggiorna brano locale",
+                    onConfirm = { newTitle, newArtists, newAlbum, newDurMs ->
+                        vm.updateLocalTrack(localTrackId, newTitle, newArtists, newAlbum, newDurMs)
+                        showEditLocalSheet = false
+                    }
+                )
+                Spacer(Modifier.height(18.dp))
             }
         }
     }

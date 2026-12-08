@@ -222,6 +222,34 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun linkUnresolvedAsLocal(
+        nameId: String,
+        title: String,
+        artistsInput: String,
+        albumName: String,
+        durationMs: Long
+    ) {
+        viewModelScope.launch {
+            val ok = repo.linkUnresolvedAsLocalTrack(nameId, title, artistsInput, albumName, durationMs)
+            if (ok) showToast("Salvato brano locale: ${title.trim()}")
+            else showToast("Inserisci almeno titolo e artista")
+        }
+    }
+
+    fun updateLocalTrack(
+        trackId: String,
+        title: String,
+        artistsInput: String,
+        albumName: String,
+        durationMs: Long
+    ) {
+        viewModelScope.launch {
+            val ok = repo.updateCustomLocalTrack(trackId, title, artistsInput, albumName, durationMs)
+            if (ok) showToast("Brano locale aggiornato")
+            else showToast("Inserisci almeno titolo e artista")
+        }
+    }
+
     suspend fun searchCandidates(artist: String, track: String, album: String): List<MatchedTrackResult> =
         repo.searchTrackCandidates(artist, track, album)
 

@@ -527,6 +527,54 @@ class SolcoCoreEnginesTest {
         assertTrue(stats.artist.keys.any { model.artists[it]?.name == "Altea" && stats.artist[it]?.plays == 2 })
         assertEquals(4, stats.artist.size)
     }
+
+    @Test
+    fun localCustomTrack_linksToCanonicalArtistsWithFeatsAndCountsHours() {
+        val maceSp = "1111111111111111111111"
+        val ibrahSp = "4444444444444444444444"
+        // Ensure placeholder local artist tags are stripped cleanly by splitArtistString
+        assertEquals(emptyList<String>(), TextNormalizer.splitArtistString("File locale"))
+        assertEquals(emptyList<String>(), TextNormalizer.splitArtistString("<unknown>"))
+
+        val raw = RawStoreSnapshot(
+            artists = mapOf(
+                maceSp to ArtistRecord(maceSp, "MACE", "https://img/mace.jpg", "ok"),
+                ibrahSp to ArtistRecord(ibrahSp, "IBRAH", "https://img/ibrah.jpg", "ok")
+            ),
+            tracks = mapOf(
+                "loc_tr:unrel1" to TrackRecord(
+                    id = "loc_tr:unrel1",
+                    name = "Inedito Studio 2026",
+                    album = null,
+                    dur = 195_000L, // 3:15
+                    isrc = null,
+                    artistsJson = """[["$maceSp","MACE"],["$ibrahSp","IBRAH"]]""",
+                    hintJson = null,
+                    st = "ok"
+                )
+            ),
+            // Raw local scrobble originally had untagged artist "File locale" and raw .mp3 title,
+            // now linked to the curated `loc_tr:unrel1` track!
+            names = mapOf(
+                "n_loc1" to NameRecord("n_loc1", "k_loc", "File locale", "inedito_studio.mp3", "", "loc_tr:unrel1", "ok")
+            ),
+            chunks = mapOf(
+                "loc:2026-12" to ChunkRecord("loc:2026-12", "loc", """[[1700010000,"n_loc1"],[1700020000,"n_loc1"],[1700030000,"n_loc1"]]""", 3)
+            )
+        )
+
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+
+        assertEquals(3, stats.totalPlays)
+        assertEquals(3L * 195_000L, stats.totalMs)
+        // Both canonical artists get all 3 plays + exact listening duration, and "File locale" NEVER appears!
+        assertEquals(3, stats.artist[maceSp]?.plays)
+        assertEquals(3L * 195_000L, stats.artist[maceSp]?.ms)
+        assertEquals(3, stats.artist[ibrahSp]?.plays)
+        assertEquals(2, stats.artist.size)
+        assertTrue(model.unresolved.isEmpty())
+    }
 }
 
 

@@ -135,7 +135,7 @@ object ScrobblerPrefs {
     )
 
     private val KNOWN_MUSIC_FRAGMENTS = listOf(
-        "spotify", "spotishit", "obelisk", "music", "deezer", "tidal", "soundcloud", "apple",
+        "spotify", "spotishit", "obelisk", "melo", "music", "deezer", "tidal", "soundcloud", "apple",
         "bandcamp", "poweramp", "symfonium", "plexamp", "musicolet", "aimp", "blackplayer",
         "pulsar", "retro", "metrolist", "innertune", "outertune", "rimusic", "vimusic", "simpmusic",
         "ytm", "revanced", "xmanager", "echo"
@@ -743,6 +743,49 @@ class SolcoMediaListenerService : NotificationListenerService() {
         }
     }
 
+    private fun cleanLocalMediaMetadata(
+        pkg: String,
+        rawTrack: String,
+        rawArtist: String,
+        rawAlbum: String
+    ): Triple<String, String, String> {
+        val extRegex = Regex("\\.(mp3|flac|m4a|wav|ogg|opus|aac|wma)$", RegexOption.IGNORE_CASE)
+        var track = extRegex.replace(rawTrack.trim(), "").trim()
+        var artist = rawArtist.trim()
+        val album = rawAlbum.trim().let { al ->
+            if (al.equals("<unknown>", true) || al.equals("unknown", true) || al.equals("unknown album", true)) "" else al
+        }
+        val artistMissing = artist.isBlank() ||
+            artist.equals("<unknown>", true) ||
+            artist.equals("unknown", true) ||
+            artist.equals("unknown artist", true) ||
+            artist.equals("artista sconosciuto", true) ||
+            artist.equals("sconosciuto", true)
+        if (artistMissing && track.isNotBlank()) {
+            // Try standard local filename pattern: "Artist - Track Title"
+            val dashSep = when {
+                track.contains(" - ") -> " - "
+                track.contains(" – ") -> " – "
+                track.contains(" — ") -> " — "
+                else -> null
+            }
+            if (dashSep != null) {
+                val left = track.substringBefore(dashSep).trim()
+                val right = track.substringAfter(dashSep).trim()
+                if (left.isNotBlank() && right.isNotBlank()) {
+                    artist = left
+                    track = right
+                }
+            }
+            if (artist.isBlank() || artist.equals("<unknown>", true) || artist.equals("unknown artist", true)) {
+                if (ScrobblerPrefs.isKnownMusicApp(pkg)) {
+                    artist = "File locale"
+                }
+            }
+        }
+        return Triple(track, artist, album)
+    }
+
     @Synchronized
     private fun handleFallbackNotificationTrack(
         pkg: String,
@@ -753,10 +796,11 @@ class SolcoMediaListenerService : NotificationListenerService() {
     ) {
         ScrobblerPrefs.recordSeenPackage(this, pkg)
         if (!ScrobblerPrefs.isEnabled(this) || !ScrobblerPrefs.isPackageAllowed(this, pkg)) return
+        val (cleanTrack, cleanArtist, cleanAlbum) = cleanLocalMediaMetadata(pkg, track, artist, album)
         val nowRt = SystemClock.elapsedRealtime()
         val nowWall = System.currentTimeMillis()
         val res = tracker.onMediaUpdate(
-            pkg = pkg, artist = artist, track = track, album = album,
+            pkg = pkg, artist = cleanArtist, track = cleanTrack, album = cleanAlbum,
             durationMs = 0L, artUri = null,
             isPlaying = isPlaying, isBuffering = false, isPausedOrStopped = !isPlaying,
             positionMs = -1L, nowRt = nowRt, nowSec = nowWall / 1000L
@@ -783,14 +827,15 @@ class SolcoMediaListenerService : NotificationListenerService() {
             stateCode == PlaybackState.STATE_STOPPED ||
             stateCode == PlaybackState.STATE_NONE
 
-        val track = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+        val rawTrack = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
             ?: ""
-        val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
+        val rawArtist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
             ?: ""
-        val album = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
+        val rawAlbum = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
+        val (track, artist, album) = cleanLocalMediaMetadata(pkg, rawTrack, rawArtist, rawAlbum)
         val durMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0L) ?: 0L
         val artUri = meta?.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
             ?: meta?.getString(MediaMetadata.METADATA_KEY_ART_URI)

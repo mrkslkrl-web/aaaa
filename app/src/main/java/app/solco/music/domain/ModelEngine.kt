@@ -298,11 +298,14 @@ object ModelEngine {
 
             // Enrich with ALL featuring & collaborating artists from hint, linked NameRecords (Spotishit/ListenBrainz/Last.fm),
             // and "(feat. ...)" / "(con ...)" annotations in track titles!
+            // For user-curated custom local tracks (`loc_tr:`), trust their curated `artistsJson` + title feats cleanly.
             val extraArtistNames = LinkedHashSet<String>()
             hint?.an?.let { extraArtistNames.addAll(TextNormalizer.splitArtistString(it)) }
-            for (nr in linkedNames) {
-                extraArtistNames.addAll(TextNormalizer.splitArtistString(nr.artist))
-                extraArtistNames.addAll(TextNormalizer.extractFeaturingArtists(nr.track))
+            if (!t.id.startsWith("loc_tr:")) {
+                for (nr in linkedNames) {
+                    extraArtistNames.addAll(TextNormalizer.splitArtistString(nr.artist))
+                    extraArtistNames.addAll(TextNormalizer.extractFeaturingArtists(nr.track))
+                }
             }
             extraArtistNames.addAll(TextNormalizer.extractFeaturingArtists(bestTitle))
             for (extra in extraArtistNames) {

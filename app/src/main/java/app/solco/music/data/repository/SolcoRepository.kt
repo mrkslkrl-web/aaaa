@@ -31,6 +31,7 @@ import app.solco.music.data.model.NowPlaying
 import app.solco.music.data.model.PeriodStats
 import app.solco.music.data.model.ReleaseItem
 import app.solco.music.data.model.ReleaseScanState
+import app.solco.music.data.model.ResolvedArtist
 import app.solco.music.data.model.ReviewRecord
 import app.solco.music.data.model.SolcoModel
 import app.solco.music.data.model.SpotifyConfig
@@ -867,6 +868,192 @@ class SolcoRepository(
         )
     }
 
+    /**
+     * Resolves an input artist string (including multiple comma-separated featuring artists)
+     * against canonical artists already in the library so plays & hours merge seamlessly
+     * onto the real Spotify/Deezer artist profiles with zero duplicates.
+     */
+    private fun resolveCustomArtistsToCanonical(artistsInput: String): List<Pair<String, String>> {
+        val names = TextNormalizer.splitArtistString(artistsInput)
+        if (names.isEmpty()) return emptyList()
+        val modelArtists = _state.value.model.artists.values
+        val byNorm = HashMap<String, ResolvedArtist>()
+        for (a in modelArtists.sortedWith(
+            compareByDescending<ResolvedArtist> { TextNormalizer.isSpotifyId(it.id) }
+                .thenByDescending { it.id.startsWith("dz:") }
+                .thenByDescending { !it.img.isNullOrBlank() }
+        )) {
+            val k = TextNormalizer.norm(a.name)
+            if (k.isNotEmpty()) byNorm.putIfAbsent(k, a)
+        }
+        return names.map { rawName ->
+            val hit = byNorm[TextNormalizer.norm(rawName)]
+            if (hit != null) hit.id to hit.name
+            else TextNormalizer.syntheticArtistId(rawName) to rawName
+        }.distinctBy { it.first }
+    }
+
+    private suspend fun upsertCustomLocalTrackAndOptionalAlbum(
+        trackId: String,
+        cleanTitle: String,
+        resolvedArtists: List<Pair<String, String>>,
+        cleanAlbum: String,
+        durationMs: Long
+    ) {
+        val now = System.currentTimeMillis()
+        val dur = durationMs.coerceIn(30_000L, 60L * 60_000L)
+        val model = _state.value.model
+
+        // Ensure synthetic artists exist in Room/Firestore if brand new
+        for ((aid, aname) in resolvedArtists) {
+            if (!artistsMap.containsKey(aid) && aid.startsWith("n:")) {
+                val ae = ArtistEntity(aid, aname, null, "ok", 0, now)
+                artistsMap[aid] = ae.toRecord()
+                dao.upsertArtists(listOf(ae))
+                writeAndSync("artists", aid, mapOf("id" to aid, "name" to aname, "img" to null, "st" to "ok", "tries" to 0))
+            }
+        }
+
+        // Optional album: reuse existing canonical album with same title + primary artist, or create a local album `loc_al:`
+        var targetAlbumId: String? = null
+        if (cleanAlbum.isNotBlank()) {
+            val normAl = TextNormalizer.cleanAlbumTitle(cleanAlbum)
+            val primaryArtId = resolvedArtists.first().first
+            val existingAlbum = model.albums.values
+                .filter { it.aliasOf == null }
+                .firstOrNull { al ->
+                    TextNormalizer.cleanAlbumTitle(al.name) == normAl &&
+                        al.artists.any { it.first == primaryArtId }
+                }
+            if (existingAlbum != null) {
+                targetAlbumId = existingAlbum.id
+                val curRec = albumsMap[existingAlbum.id]
+                if (curRec != null) {
+                    val curTracks = runCatching {
+                        json.parseToJsonElement(curRec.tracksJson).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    }.getOrDefault(emptyList())
+                    if (trackId !in curTracks) {
+                        val merged = curTracks + trackId
+                        val tj = buildJsonArray { merged.forEach { add(JsonPrimitive(it)) } }.toString()
+                        val ae = AlbumEntity(
+                            curRec.id, curRec.name, curRec.type, maxOf(curRec.total ?: 0, merged.size),
+                            curRec.date, curRec.img, curRec.artistsJson, tj, curRec.st, curRec.tries, now
+                        )
+                        albumsMap[curRec.id] = ae.toRecord()
+                        dao.upsertAlbums(listOf(ae))
+                        writeAndSync(
+                            "albums", curRec.id,
+                            mapOf(
+                                "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                                "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson,
+                                "tracks" to ae.tracksJson, "st" to ae.st, "tries" to ae.tries
+                            )
+                        )
+                    }
+                }
+            } else {
+                val alKey = "$normAl|$primaryArtId"
+                val alId = "loc_al:${TextNormalizer.nameIdHash(alKey)}"
+                targetAlbumId = alId
+                val curRec = albumsMap[alId]
+                val curTracks = curRec?.tracksJson?.let { tj ->
+                    runCatching { json.parseToJsonElement(tj).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull } }.getOrDefault(emptyList())
+                }.orEmpty()
+                val merged = if (trackId in curTracks) curTracks else curTracks + trackId
+                val tj = buildJsonArray { merged.forEach { add(JsonPrimitive(it)) } }.toString()
+                val alArtJson = encodePairs(listOf(resolvedArtists.first()))
+                val artistImg = model.artists[primaryArtId]?.img
+                val ae = AlbumEntity(
+                    alId, cleanAlbum, if (merged.size >= 4) "album" else "single", merged.size,
+                    curRec?.date.orEmpty(), curRec?.img ?: artistImg, alArtJson, tj, "ok", 0, now
+                )
+                albumsMap[alId] = ae.toRecord()
+                dao.upsertAlbums(listOf(ae))
+                writeAndSync(
+                    "albums", alId,
+                    mapOf(
+                        "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                        "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson,
+                        "tracks" to ae.tracksJson, "st" to "ok", "tries" to 0
+                    )
+                )
+            }
+        }
+
+        val artistsJson = encodePairs(resolvedArtists)
+        val te = TrackEntity(
+            id = trackId, name = cleanTitle, album = targetAlbumId, dur = dur, isrc = null,
+            artistsJson = artistsJson, hintJson = null, st = "ok", disc = 1, num = 0, tries = 0, u = now
+        )
+        tracksMap[trackId] = te.toRecord()
+        dao.upsertTracks(listOf(te))
+        writeAndSync(
+            "tracks", trackId,
+            mapOf(
+                "id" to trackId, "name" to cleanTitle, "album" to targetAlbumId, "dur" to dur,
+                "isrc" to null, "artists" to artistsJson, "hint" to null, "st" to "ok",
+                "disc" to 1, "num" to 0, "tries" to 0
+            )
+        )
+    }
+
+    /**
+     * Permanently links an unresolved scrobble (e.g. local file / unreleased track played on Melo)
+     * as a custom local track linked to real canonical artists (+ all featuring artists!).
+     */
+    suspend fun linkUnresolvedAsLocalTrack(
+        nameId: String,
+        title: String,
+        artistsInput: String,
+        albumName: String = "",
+        durationMs: Long = 180_000L
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim()
+        val resolvedArtists = resolveCustomArtistsToCanonical(artistsInput)
+        if (cleanTitle.isBlank() || resolvedArtists.isEmpty()) return@withContext false
+
+        val trackKey = "${resolvedArtists.joinToString(",") { it.first }}|${TextNormalizer.norm(cleanTitle)}"
+        val trackId = "loc_tr:${TextNormalizer.nameIdHash(trackKey)}"
+        upsertCustomLocalTrackAndOptionalAlbum(trackId, cleanTitle, resolvedArtists, albumName.trim(), durationMs)
+
+        val nr = namesMap[nameId]
+        if (nr != null) {
+            val updated = nr.copy(tid = trackId, st = "ok", u = System.currentTimeMillis())
+            namesMap[nameId] = updated
+            dao.upsertNames(listOf(NameEntity(updated.id, updated.k, updated.artist, updated.track, updated.album, updated.tid, updated.st, updated.tries, updated.nt, updated.u)))
+            writeAndSync(
+                "names",
+                updated.id,
+                mapOf(
+                    "id" to updated.id, "k" to updated.k, "artist" to updated.artist,
+                    "track" to updated.track, "album" to updated.album, "tid" to updated.tid,
+                    "st" to "ok", "tries" to updated.tries, "nt" to updated.nt
+                )
+            )
+        }
+        rebuildModel()
+        true
+    }
+
+    /**
+     * Edits metadata (title, artists/feats, optional album, duration) of an existing custom local track (`loc_tr:`).
+     */
+    suspend fun updateCustomLocalTrack(
+        trackId: String,
+        title: String,
+        artistsInput: String,
+        albumName: String = "",
+        durationMs: Long = 180_000L
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!trackId.startsWith("loc_tr:")) return@withContext false
+        val cleanTitle = title.trim()
+        val resolvedArtists = resolveCustomArtistsToCanonical(artistsInput)
+        if (cleanTitle.isBlank() || resolvedArtists.isEmpty()) return@withContext false
+        upsertCustomLocalTrackAndOptionalAlbum(trackId, cleanTitle, resolvedArtists, albumName.trim(), durationMs)
+        rebuildModel()
+        true
+    }
+
     // ==================== LAST.FM SCROBBLE SYNC ====================
 
     private suspend fun syncLastFm(cfg: LastFmConfig, maxPages: Int = 10) {
@@ -1166,6 +1353,7 @@ class SolcoRepository(
         // Prioritize most recently played stubs first (so last 7 days' plays ALWAYS resolve FIRST!)
         val stubCandidates = model.tracks.values
             .filter {
+                if (it.id.startsWith("loc_tr:")) return@filter false
                 val rawRec = tracksMap[it.id]
                 val missingRealAlbum = rawRec?.album.isNullOrBlank() ||
                     rawRec?.album?.startsWith("hint:") == true ||

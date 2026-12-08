@@ -173,7 +173,12 @@ object TextNormalizer {
                 }
                 restored.trim()
             }
-            .filter { it.isNotBlank() && it != "?" && it != "…" && it != "..." }
+            .filter {
+                val lower = it.lowercase()
+                it.isNotBlank() && it != "?" && it != "…" && it != "..." &&
+                    lower != "<unknown>" && lower != "unknown" && lower != "unknown artist" &&
+                    lower != "artista sconosciuto" && lower != "file locale"
+            }
             .distinctBy { norm(it) }
     }
 
