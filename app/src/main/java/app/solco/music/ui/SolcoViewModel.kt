@@ -250,6 +250,34 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun addManualPlay(trackId: String, trackTitle: String, count: Int = 1) {
+        viewModelScope.launch {
+            val added = repo.addManualTrackPlays(trackId, count)
+            if (added > 0) {
+                showToast(if (added == 1) "+1 ascolto aggiunto a $trackTitle" else "+$added ascolti aggiunti a $trackTitle")
+            }
+        }
+    }
+
+    fun addManualAlbumPlays(albumName: String, trackIds: List<String>) {
+        viewModelScope.launch {
+            val added = repo.addManualAlbumPlays(trackIds)
+            if (added > 0) {
+                showToast("+$added ascolti aggiunti a $albumName")
+            }
+        }
+    }
+
+    fun removeLastManualPlay(songId: String, trackTitle: String) {
+        viewModelScope.launch {
+            val ok = repo.removeLastManualTrackPlay(songId)
+            if (ok) showToast("-1 ascolto manuale rimosso da $trackTitle")
+            else showToast("Nessun ascolto manuale da rimuovere")
+        }
+    }
+
+    fun manualPlayCount(songId: String): Int = repo.manualPlayCountForSong(songId)
+
     suspend fun searchCandidates(artist: String, track: String, album: String): List<MatchedTrackResult> =
         repo.searchTrackCandidates(artist, track, album)
 

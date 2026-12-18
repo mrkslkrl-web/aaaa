@@ -67,6 +67,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -87,6 +90,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,6 +114,8 @@ import app.solco.music.ui.SolcoViewModel
 import app.solco.music.ui.components.CoverArt
 import app.solco.music.ui.components.EmptyPlaceholder
 import app.solco.music.ui.components.GlassCard
+import app.solco.music.ui.components.PeriodChipRow
+import app.solco.music.ui.components.formatDurationShort
 import app.solco.music.ui.components.formatInt
 import app.solco.music.ui.theme.SolcoColors
 import kotlinx.coroutines.launch
@@ -307,6 +313,13 @@ fun TopScreen(
 
 // ==================== UWUFUFU TOURNAMENTS SCREEN ====================
 
+private data class UwuEntityDisplay(
+    val title: String,
+    val subtitle: String,
+    val img: String?,
+    val round: Boolean
+)
+
 @Composable
 fun UwuFufuScreen(
     state: SolcoUiSnapshot,
@@ -317,35 +330,107 @@ fun UwuFufuScreen(
     var creating by remember { mutableStateOf(false) }
 
     val model = state.model
-    val stats = state.statsAll
+    val statsAll = state.statsAll
 
-    fun resolveEntity(kind: String, id: String): Triple<String, String?, Boolean> = when (kind) {
-        "artist" -> model.artists[model.artistCanon[id] ?: id]?.let { Triple(it.name, it.img, true) } ?: Triple(id, null, true)
-        "album" -> model.albums[model.albumCanon[id] ?: id]?.let { Triple(it.name, it.img, false) } ?: Triple(id, null, false)
-        else -> model.songs[model.songOf[id] ?: id]?.let { Triple(it.title, it.img, false) } ?: Triple(id, null, false)
+    fun resolveEntity(kind: String, id: String): UwuEntityDisplay = when (kind) {
+        "artist" -> {
+            val cid = model.artistCanon[id] ?: id
+            val a = model.artists[cid]
+            val st = statsAll.artist[cid]
+            val sub = if (st != null) "${formatInt(st.plays)} ascolti · ${formatDurationShort(st.ms)}" else ""
+            UwuEntityDisplay(a?.name ?: id, sub, a?.img, true)
+        }
+        "album" -> {
+            val cid = model.albumCanon[id] ?: id
+            val al = model.albums[cid]
+            val st = statsAll.album[cid]
+            val art = al?.artists?.joinToString(", ") { it.second }.orEmpty()
+            val statsPart = if (st != null) "${formatInt(st.totalPlays)} ascolti · ${formatDurationShort(st.ms)}" else ""
+            val sub = listOf(art, statsPart).filter { it.isNotBlank() }.joinToString(" · ")
+            UwuEntityDisplay(al?.name ?: id, sub, al?.img, false)
+        }
+        else -> {
+            val sid = model.songOf[id] ?: id
+            val s = model.songs[sid]
+            val st = statsAll.song[sid]
+            val art = s?.artists?.joinToString(", ") { it.second }.orEmpty()
+            val statsPart = if (st != null) "${formatInt(st.plays)} ascolti · ${formatDurationShort(st.ms)}" else ""
+            val sub = listOf(art, statsPart).filter { it.isNotBlank() }.joinToString(" · ")
+            UwuEntityDisplay(s?.title ?: id, sub, s?.img, false)
+        }
     }
 
     if (creating) {
         var name by remember { mutableStateOf("") }
         var kind by remember { mutableStateOf("artist") }
-        var size by remember { mutableIntStateOf(16) }
+        var period by remember { mutableStateOf("all") }
+        var pickMode by remember { mutableStateOf("plays") } // "plays", "time", "random", "manual"
+        var countText by remember { mutableStateOf("16") }
+        var useAll by remember { mutableStateOf(false) }
+        var filterArtistId by remember { mutableStateOf<String?>(null) }
+        var artistSearch by remember { mutableStateOf("") }
+        var manualSearch by remember { mutableStateOf("") }
+        var manualSelected by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-        val pool = remember(model, stats, kind, size) {
-            val ids = when (kind) {
-                "artist" -> stats.artist.entries.sortedByDescending { it.value.plays }.map { it.key }
-                "album" -> stats.album.entries
-                    .filter { model.albums[it.key]?.let { a -> a.aliasOf == null && a.total >= ModelEngine.ALBUM_MIN_TRACKS } == true }
-                    .sortedByDescending { it.value.totalPlays }.map { it.key }
-                else -> stats.song.entries.sortedByDescending { it.value.plays }.map { it.key }
-            }
-            ids.take(size)
+        val pStats = remember(model, period) { vm.statsForPeriod(period) }
+
+        // Clear artist filter & manual picks when switching category
+        LaunchedEffect(kind) {
+            filterArtistId = null
+            artistSearch = ""
+            manualSelected = emptySet()
         }
 
-        Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        val rankedArtistsForFilter = remember(model, pStats) {
+            pStats.artist.entries
+                .sortedByDescending { it.value.plays }
+                .mapNotNull { (aid, _) -> model.artists[aid]?.takeIf { it.name.isNotBlank() && it.name != "?" && it.name != "…" } }
+        }
+
+        val allEligibleIds = remember(model, pStats, kind, pickMode, filterArtistId) {
+            val base: List<Pair<String, Long>> = when (kind) {
+                "artist" -> pStats.artist.entries.mapNotNull { (aid, st) ->
+                    val a = model.artists[aid] ?: return@mapNotNull null
+                    if (a.name.isBlank() || a.name == "?" || a.name == "…") return@mapNotNull null
+                    aid to (if (pickMode == "time") st.ms else st.plays.toLong())
+                }
+                "album" -> pStats.album.entries.mapNotNull { (alId, st) ->
+                    val al = model.albums[alId] ?: return@mapNotNull null
+                    if (al.aliasOf != null || al.total < ModelEngine.ALBUM_MIN_TRACKS) return@mapNotNull null
+                    if (filterArtistId != null && al.artists.none { it.first == filterArtistId }) return@mapNotNull null
+                    alId to (if (pickMode == "time") st.ms else st.totalPlays.toLong())
+                }
+                else -> pStats.song.entries.mapNotNull { (sid, st) ->
+                    val s = model.songs[sid] ?: return@mapNotNull null
+                    if (s.title.isBlank() || s.title == "?" || s.title == "…") return@mapNotNull null
+                    if (filterArtistId != null && s.artists.none { it.first == filterArtistId }) return@mapNotNull null
+                    sid to (if (pickMode == "time") st.ms else st.plays.toLong())
+                }
+            }
+            base.sortedByDescending { it.second }.map { it.first }
+        }
+
+        val requestedCount = countText.toIntOrNull()?.coerceAtLeast(2) ?: 16
+        val effectiveCount = if (useAll) allEligibleIds.size else requestedCount.coerceAtMost(allEligibleIds.size)
+
+        val previewPoolSize = if (pickMode == "manual") manualSelected.size else effectiveCount
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { creating = false }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro") }
-                Text("Nuovo torneo UwuFufu", style = MaterialTheme.typography.headlineMedium)
+                Column {
+                    Text("Nuovo torneo UwuFufu", style = MaterialTheme.typography.headlineMedium)
+                    Text("Nessun limite di partecipanti!", style = MaterialTheme.typography.labelSmall, color = SolcoColors.AccentMint)
+                }
             }
+
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
@@ -354,32 +439,235 @@ fun UwuFufuScreen(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+
             Text("Categoria", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("artist" to "Artisti", "album" to "Album", "track" to "Singoli").forEach { (k, l) ->
-                    FilterChip(selected = kind == k, onClick = { kind = k }, label = { Text(l) })
+                listOf("artist" to "Artisti", "album" to "Album", "track" to "Singoli / Brani").forEach { (k, l) ->
+                    FilterChip(
+                        selected = kind == k,
+                        onClick = { kind = k },
+                        label = { Text(l, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SolcoColors.AccentPink.copy(alpha = 0.24f),
+                            selectedLabelColor = SolcoColors.TextPrimary
+                        )
+                    )
                 }
             }
-            Text("Partecipanti (i tuoi più ascoltati)", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(8, 16, 32, 64).forEach { n ->
-                    FilterChip(selected = size == n, onClick = { size = n }, label = { Text("$n") })
+
+            Text("Periodo", style = MaterialTheme.typography.titleMedium)
+            PeriodChipRow(selectedPeriod = period, years = model.years, onSelect = { period = it })
+
+            // Optional Artist filter for Albums or Songs (e.g. "Tutti i brani di un artista")
+            if (kind != "artist") {
+                val filteredArtists = remember(artistSearch, rankedArtistsForFilter) {
+                    val q = TextNormalizer.norm(artistSearch)
+                    rankedArtistsForFilter.filter { q.isEmpty() || TextNormalizer.norm(it.name).contains(q) }.take(12)
+                }
+                Text("Filtra per artista (opzionale)", style = MaterialTheme.typography.titleMedium)
+                OutlinedTextField(
+                    value = artistSearch,
+                    onValueChange = { artistSearch = it },
+                    placeholder = { Text("Cerca un artista (lascia vuoto = tutti)…", fontSize = 13.sp) },
+                    trailingIcon = {
+                        if (artistSearch.isNotEmpty() || filterArtistId != null) {
+                            IconButton(onClick = { artistSearch = ""; filterArtistId = null }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Reset", tint = SolcoColors.TextMuted)
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = filterArtistId == null,
+                        onClick = { filterArtistId = null },
+                        label = { Text("Tutti gli artisti", fontSize = 11.sp) }
+                    )
+                    filteredArtists.forEach { art ->
+                        FilterChip(
+                            selected = filterArtistId == art.id,
+                            onClick = { filterArtistId = if (filterArtistId == art.id) null else art.id },
+                            label = { Text(art.name, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = SolcoColors.AccentCyan.copy(alpha = 0.22f),
+                                selectedLabelColor = SolcoColors.AccentCyan
+                            )
+                        )
+                    }
                 }
             }
-            Text("Trovati ${pool.size} partecipanti pronti", style = MaterialTheme.typography.bodyMedium, color = SolcoColors.AccentCyan)
+
+            Text("Come scegliere i partecipanti", style = MaterialTheme.typography.titleMedium)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    "plays" to "Più ascoltati",
+                    "time" to "Più minuti",
+                    "random" to "Casuali",
+                    "manual" to "Scegli tu"
+                ).forEach { (m, l) ->
+                    FilterChip(
+                        selected = pickMode == m,
+                        onClick = { pickMode = m },
+                        label = { Text(l, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SolcoColors.AccentViolet.copy(alpha = 0.24f),
+                            selectedLabelColor = SolcoColors.TextPrimary
+                        )
+                    )
+                }
+            }
+
+            if (pickMode != "manual") {
+                Text("Quanti partecipanti? (qualsiasi numero, senza limite)", style = MaterialTheme.typography.titleMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(8, 16, 32, 64, 128).forEach { n ->
+                        val sel = !useAll && countText == n.toString()
+                        FilterChip(
+                            selected = sel,
+                            onClick = { useAll = false; countText = n.toString() },
+                            label = { Text("$n", fontSize = 12.sp) }
+                        )
+                    }
+                    FilterChip(
+                        selected = useAll,
+                        onClick = { useAll = true },
+                        label = { Text("Tutti (${formatInt(allEligibleIds.size)})", fontSize = 12.sp, fontWeight = FontWeight.Bold) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SolcoColors.AccentMint.copy(alpha = 0.24f),
+                            selectedLabelColor = SolcoColors.AccentMint
+                        )
+                    )
+                }
+
+                OutlinedTextField(
+                    value = if (useAll) allEligibleIds.size.toString() else countText,
+                    onValueChange = { raw ->
+                        useAll = false
+                        countText = raw.filter(Char::isDigit)
+                    },
+                    label = { Text("Numero personalizzato (2 – ${formatInt(allEligibleIds.size)})") },
+                    placeholder = { Text("Es. 25, 50, 100, 250…") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                // Unlimited free manual selection picker
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Selezionati: ${formatInt(manualSelected.size)}",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = SolcoColors.AccentMint
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = { manualSelected = allEligibleIds.toSet() }) {
+                            Text("Tutti", fontSize = 12.sp, color = SolcoColors.AccentCyan)
+                        }
+                        if (manualSelected.isNotEmpty()) {
+                            TextButton(onClick = { manualSelected = emptySet() }) {
+                                Text("Svuota", fontSize = 12.sp, color = SolcoColors.AccentCoral)
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = manualSearch,
+                    onValueChange = { manualSearch = it },
+                    placeholder = { Text("Cerca e spunta tutti quelli che vuoi…", fontSize = 13.sp) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                val manualCandidates = remember(allEligibleIds, manualSearch, kind) {
+                    val q = TextNormalizer.norm(manualSearch)
+                    allEligibleIds.mapNotNull { id ->
+                        val info = resolveEntity(kind, id)
+                        if (q.isNotEmpty() && !TextNormalizer.norm(info.title).contains(q) && !TextNormalizer.norm(info.subtitle).contains(q)) {
+                            return@mapNotNull null
+                        }
+                        id to info
+                    }.take(80)
+                }
+                GlassCard(contentPadding = PaddingValues(8.dp)) {
+                    LazyColumn(modifier = Modifier.height(260.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        items(manualCandidates, key = { it.first }) { (id, info) ->
+                            val checked = id in manualSelected
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        manualSelected = if (checked) manualSelected - id else manualSelected + id
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = {
+                                        manualSelected = if (checked) manualSelected - id else manualSelected + id
+                                    }
+                                )
+                                CoverArt(url = info.img, name = info.title, size = 36.dp, round = info.round)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(info.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (info.subtitle.isNotBlank()) {
+                                        Text(info.subtitle, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                "Pronti ${formatInt(previewPoolSize)} partecipanti (${(previewPoolSize - 1).coerceAtLeast(0)} sfide totali)",
+                style = MaterialTheme.typography.bodyMedium,
+                color = SolcoColors.AccentCyan
+            )
+
             Button(
                 onClick = {
-                    if (pool.size < 2) {
+                    val finalPool = when (pickMode) {
+                        "manual" -> manualSelected.toList()
+                        "random" -> allEligibleIds.shuffled().take(effectiveCount)
+                        else -> allEligibleIds.take(effectiveCount)
+                    }
+                    if (finalPool.size < 2) {
                         vm.showToast("Servono almeno 2 partecipanti")
                         return@Button
                     }
                     val id = UUID.randomUUID().toString().take(8)
                     val now = System.currentTimeMillis()
+                    val artistLabel = filterArtistId?.let { model.artists[it]?.name }
+                    val defaultName = buildString {
+                        append("Torneo ")
+                        append(if (kind == "artist") "Artisti" else if (kind == "album") "Album" else "Singoli")
+                        if (!artistLabel.isNullOrBlank()) append(" · $artistLabel")
+                        append(" (${finalPool.size})")
+                    }
                     val t = UwuTournament(
                         id = id,
-                        name = name.ifBlank { "Torneo ${if (kind == "artist") "Artisti" else if (kind == "album") "Album" else "Singoli"}" },
+                        name = name.ifBlank { defaultName },
                         kind = kind,
-                        seed = ModelEngine.buildBracketSeed(pool, shuffle = true),
+                        seed = ModelEngine.buildBracketSeed(finalPool, shuffle = true),
                         picks = emptyList(),
                         created = now,
                         updated = now
@@ -393,6 +681,7 @@ fun UwuFufuScreen(
             ) {
                 Text("Inizia torneo", color = Color.White, fontWeight = FontWeight.ExtraBold)
             }
+            Spacer(Modifier.height(90.dp))
         }
         return
     }
@@ -400,7 +689,8 @@ fun UwuFufuScreen(
     val active = activeId?.let { id -> state.tournaments.find { it.id == id } }
     if (active != null) {
         val bracket = remember(active) { ModelEngine.evaluateBracket(active) }
-        val totalMatches = (active.seed.count { it != null } - 1).coerceAtLeast(1)
+        val participantsCount = remember(active.seed) { active.seed.count { it != null } }
+        val totalMatches = (participantsCount - 1).coerceAtLeast(1)
         var confirmDelete by remember { mutableStateOf(false) }
 
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -414,7 +704,8 @@ fun UwuFufuScreen(
                     Column {
                         Text(active.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            if (bracket.done) "Completato!" else "${ModelEngine.roundLabel(bracket.roundSize)} · Sfida ${bracket.matchNo}/${bracket.matchesInRound}",
+                            if (bracket.done) "Completato · $participantsCount in gara"
+                            else "${ModelEngine.roundLabel(bracket.roundSize)} · Sfida ${bracket.matchNo}/${bracket.matchesInRound} · ${bracket.picksUsed}/$totalMatches",
                             style = MaterialTheme.typography.labelSmall,
                             color = SolcoColors.AccentPink
                         )
@@ -443,21 +734,85 @@ fun UwuFufuScreen(
 
             if (bracket.done && bracket.champion != null) {
                 val champ = resolveEntity(active.kind, bracket.champion)
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    GlassCard(glowBorder = true, accentColor = SolcoColors.AccentGold, contentPadding = PaddingValues(28.dp)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val runnerUpId = bracket.eliminatedAtSize.entries.firstOrNull { it.value == 2 }?.key
+                val semiIds = bracket.eliminatedAtSize.entries.filter { it.value == 4 }.map { it.key }
+
+                Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    GlassCard(glowBorder = true, accentColor = SolcoColors.AccentGold, contentPadding = PaddingValues(24.dp)) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             Text("🏆 VINCITORE", color = SolcoColors.AccentGold, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
-                            CoverArt(url = champ.second, name = champ.first, size = 140.dp, round = champ.third, glow = true)
-                            Text(champ.first, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
-                            OutlinedButton(onClick = {
-                                vm.saveTournament(active.copy(picks = emptyList(), updated = System.currentTimeMillis()))
-                            }) {
-                                Icon(Icons.Rounded.Refresh, contentDescription = null)
-                                Spacer(Modifier.width(6.dp))
-                                Text("Rigioca torneo")
+                            CoverArt(url = champ.img, name = champ.title, size = 140.dp, round = champ.round, glow = true)
+                            Text(champ.title, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
+                            if (champ.subtitle.isNotBlank()) {
+                                Text(champ.subtitle, style = MaterialTheme.typography.bodySmall, color = SolcoColors.TextSecondary, textAlign = TextAlign.Center)
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick = {
+                                    vm.saveTournament(active.copy(picks = emptyList(), updated = System.currentTimeMillis()))
+                                }) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Rigioca")
+                                }
+                                Button(
+                                    onClick = {
+                                        val entrants = active.seed.filterNotNull()
+                                        vm.saveTournament(
+                                            active.copy(
+                                                seed = ModelEngine.buildBracketSeed(entrants, shuffle = true),
+                                                picks = emptyList(),
+                                                updated = System.currentTimeMillis()
+                                            )
+                                        )
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentPink)
+                                ) {
+                                    Icon(Icons.Rounded.Shuffle, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Rimescola", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
                     }
+
+                    if (runnerUpId != null || semiIds.isNotEmpty()) {
+                        GlassCard(contentPadding = PaddingValues(14.dp)) {
+                            Text("Podio finale", style = MaterialTheme.typography.titleMedium, color = SolcoColors.AccentCyan)
+                            Spacer(Modifier.height(8.dp))
+                            runnerUpId?.let { rid ->
+                                val r = resolveEntity(active.kind, rid)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("🥈", fontSize = 18.sp)
+                                    CoverArt(url = r.img, name = r.title, size = 40.dp, round = r.round)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(r.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (r.subtitle.isNotBlank()) Text(r.subtitle, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                            semiIds.forEach { sid ->
+                                val s = resolveEntity(active.kind, sid)
+                                Spacer(Modifier.height(8.dp))
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Text("🥉", fontSize = 18.sp)
+                                    CoverArt(url = s.img, name = s.title, size = 36.dp, round = s.round)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(s.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (s.subtitle.isNotBlank()) Text(s.subtitle, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(80.dp))
                 }
             } else if (bracket.a != null && bracket.b != null) {
                 val entA = resolveEntity(active.kind, bracket.a)
@@ -468,9 +823,10 @@ fun UwuFufuScreen(
                 ) {
                     DuelCard(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
-                        name = entA.first,
-                        img = entA.second,
-                        round = entA.third,
+                        name = entA.title,
+                        subtitle = entA.subtitle,
+                        img = entA.img,
+                        round = entA.round,
                         accent = SolcoColors.AccentViolet,
                         onPick = {
                             vm.saveTournament(active.copy(picks = active.picks + 0, updated = System.currentTimeMillis()))
@@ -488,9 +844,10 @@ fun UwuFufuScreen(
                     }
                     DuelCard(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
-                        name = entB.first,
-                        img = entB.second,
-                        round = entB.third,
+                        name = entB.title,
+                        subtitle = entB.subtitle,
+                        img = entB.img,
+                        round = entB.round,
                         accent = SolcoColors.AccentCyan,
                         onPick = {
                             vm.saveTournament(active.copy(picks = active.picks + 1, updated = System.currentTimeMillis()))
@@ -546,7 +903,7 @@ fun UwuFufuScreen(
             EmptyPlaceholder(
                 icon = Icons.Rounded.SportsKabaddi,
                 title = "Nessun torneo",
-                subtitle = "Sfida i tuoi artisti, album o singoli preferiti 1 contro 1 finché ne resta uno.",
+                subtitle = "Sfida quanti artisti, album o singoli vuoi 1 contro 1, senza limiti, finché ne resta uno.",
                 actionLabel = "Crea torneo",
                 onAction = { creating = true }
             )
@@ -561,7 +918,7 @@ fun UwuFufuScreen(
                     GlassCard(onClick = { activeId = t.id }, glowBorder = b.done, accentColor = SolcoColors.AccentGold) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (champ != null) {
-                                CoverArt(url = champ.second, name = champ.first, size = 50.dp, round = champ.third)
+                                CoverArt(url = champ.img, name = champ.title, size = 50.dp, round = champ.round)
                             } else {
                                 Box(
                                     modifier = Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)).background(SolcoColors.AccentPink.copy(alpha = 0.2f)),
@@ -573,7 +930,7 @@ fun UwuFufuScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(t.name, fontWeight = FontWeight.Bold)
                                 Text(
-                                    if (b.done && champ != null) "🏆 ${champ.first}"
+                                    if (b.done && champ != null) "🏆 ${champ.title}"
                                     else "${t.seed.count { it != null }} in gara · ${b.picksUsed} scelte fatte",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = if (b.done) SolcoColors.AccentGold else SolcoColors.TextSecondary
@@ -591,6 +948,7 @@ fun UwuFufuScreen(
 private fun DuelCard(
     modifier: Modifier,
     name: String,
+    subtitle: String,
     img: String?,
     round: Boolean,
     accent: Color,
@@ -608,8 +966,12 @@ private fun DuelCard(
             verticalArrangement = Arrangement.Center
         ) {
             CoverArt(url = img, name = name, size = 112.dp, round = round, glow = true)
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
             Text(name, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (subtitle.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = SolcoColors.TextSecondary, textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Spacer(Modifier.height(4.dp))
             Text("Tocca per scegliere", style = MaterialTheme.typography.labelSmall, color = accent)
         }

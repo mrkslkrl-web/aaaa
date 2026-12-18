@@ -529,13 +529,15 @@ object ModelEngine {
             }
         }
 
-        // 5. Parse play chunks (Spotify + Last.fm + ListenBrainz 'lb' + Direct Android MediaSession 'loc') & unresolved names
+        // 5. Parse play chunks (Spotify + Manual 'man' + Last.fm + ListenBrainz 'lb' + Direct Android MediaSession 'loc') & unresolved names
         val spChunks = mutableListOf<ChunkRecord>()
+        val manChunks = mutableListOf<ChunkRecord>()
         val lfmChunks = mutableListOf<ChunkRecord>()
         val locChunks = mutableListOf<ChunkRecord>()
         for (c in raw.chunks.values) {
             when {
                 c.src == "sp" -> spChunks.add(c)
+                c.src == "man" || c.id.startsWith("man:") -> manChunks.add(c)
                 c.src == "loc" || c.id.startsWith("loc:") || c.src == "lb" || c.id.startsWith("lb:") -> locChunks.add(c)
                 else -> lfmChunks.add(c)
             }
@@ -603,6 +605,20 @@ object ModelEngine {
             } else {
                 plays.add(PlayEvent(playTs, ref, ms, null, false))
                 spCount++
+            }
+        }
+
+        // Manual plays (`man:YYYY-MM`): ALWAYS counted (never deduplicated away against Spotify/ListenBrainz/Last.fm)
+        for (chunk in manChunks) {
+            runCatching {
+                val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
+                for (el in arr) {
+                    val row = el.jsonArray
+                    val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                    val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
+                    val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+                    plays.add(PlayEvent(ts, tid, ms, null, false))
+                }
             }
         }
 

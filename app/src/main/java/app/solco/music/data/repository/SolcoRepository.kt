@@ -341,7 +341,6 @@ class SolcoRepository(
         }
         if (runMatcher) {
             runSmartMatcher(maxItems = 150)
-            refreshArtistImages(force = false)
         }
     }
 
@@ -1052,6 +1051,161 @@ class SolcoRepository(
         upsertCustomLocalTrackAndOptionalAlbum(trackId, cleanTitle, resolvedArtists, albumName.trim(), durationMs)
         rebuildModel()
         true
+    }
+
+    // ==================== MANUAL PLAY LOGGING (e.g. YouTube album reactions!) ====================
+
+    private fun resolveTrackIdAndDurForManual(trackOrSongId: String): Pair<String, Long> {
+        val model = _state.value.model
+        val tid = if (model.tracks.containsKey(trackOrSongId)) {
+            trackOrSongId
+        } else {
+            val canonSid = model.songOf[trackOrSongId] ?: trackOrSongId
+            model.songs[canonSid]?.versions?.firstOrNull() ?: trackOrSongId
+        }
+        val dur = (model.tracks[tid]?.dur?.takeIf { it > 0L }
+            ?: model.songs[model.songOf[tid] ?: tid]?.dur?.takeIf { it > 0L }
+            ?: 180_000L)
+        return tid to dur
+    }
+
+    private suspend fun appendManualChunkRows(rows: List<Triple<Long, Long, String>>) {
+        if (rows.isEmpty()) return
+        val nowMs = System.currentTimeMillis()
+        val byMonth = LinkedHashMap<String, MutableList<Triple<Long, Long, String>>>()
+        val fmt = DateTimeFormatter.ofPattern("yyyy-MM")
+        for (r in rows) {
+            val ym = Instant.ofEpochSecond(r.first).atZone(ZoneId.of("UTC")).format(fmt)
+            byMonth.getOrPut(ym) { mutableListOf() }.add(r)
+        }
+        for ((ym, newEntries) in byMonth) {
+            val chunkId = "man:$ym"
+            val existingArr = chunksMap[chunkId]?.dataJson?.let {
+                runCatching { json.parseToJsonElement(it).jsonArray }.getOrNull()
+            } ?: JsonArray(emptyList())
+            val merged = mutableListOf<Triple<Long, Long, String>>()
+            for (el in existingArr) {
+                val arr = el.jsonArray
+                val ts = arr.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                val ms = arr.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
+                val tid = arr.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
+                merged.add(Triple(ts, ms, tid))
+            }
+            merged.addAll(newEntries)
+            merged.sortBy { it.first }
+            val dataStr = buildJsonArray {
+                for ((ts, ms, tid) in merged) {
+                    add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(ms)); add(JsonPrimitive(tid)) })
+                }
+            }.toString()
+            val ce = ChunkEntity(chunkId, "man", dataStr, merged.size, nowMs)
+            chunksMap[chunkId] = ce.toRecord()
+            dao.upsertChunks(listOf(ce))
+            writeAndSync("chunks", chunkId, mapOf("id" to chunkId, "src" to "man", "data" to dataStr, "n" to merged.size))
+        }
+        rebuildModel()
+    }
+
+    /**
+     * Adds `count` manual plays for a single track (using its real duration so hours/minutes count accurately).
+     */
+    suspend fun addManualTrackPlays(trackOrSongId: String, count: Int = 1): Int = withContext(Dispatchers.IO) {
+        val safeCount = count.coerceIn(1, 50)
+        val (tid, durMs) = resolveTrackIdAndDurForManual(trackOrSongId)
+        val nowSec = System.currentTimeMillis() / 1000L
+        val stepSec = (durMs / 1000L).coerceIn(30L, 600L)
+        val rows = (0 until safeCount).map { i ->
+            val ts = nowSec - (safeCount - 1 - i) * stepSec
+            Triple(ts, durMs, tid)
+        }
+        appendManualChunkRows(rows)
+        safeCount
+    }
+
+    /**
+     * Adds 1 manual play for every track in an album (e.g. after watching a full YouTube album reaction!).
+     */
+    suspend fun addManualAlbumPlays(trackIds: List<String>): Int = withContext(Dispatchers.IO) {
+        if (trackIds.isEmpty()) return@withContext 0
+        val resolved = trackIds.map { resolveTrackIdAndDurForManual(it) }
+        val totalDurSec = resolved.sumOf { (it.second / 1000L).coerceAtLeast(30L) }
+        var cursorSec = (System.currentTimeMillis() / 1000L) - totalDurSec
+        val rows = resolved.map { (tid, durMs) ->
+            val r = Triple(cursorSec, durMs, tid)
+            cursorSec += (durMs / 1000L).coerceAtLeast(30L)
+            r
+        }
+        appendManualChunkRows(rows)
+        rows.size
+    }
+
+    /**
+     * Removes the most recent manual play for any version of `songId` (undo if accidentally tapped).
+     */
+    suspend fun removeLastManualTrackPlay(songId: String): Boolean = withContext(Dispatchers.IO) {
+        val model = _state.value.model
+        val canonSid = model.songOf[songId] ?: songId
+        val targetTids = (model.songs[canonSid]?.versions.orEmpty() + listOf(songId, canonSid)).toSet()
+
+        var bestChunkId: String? = null
+        var bestIdx = -1
+        var bestTs = Long.MIN_VALUE
+
+        for ((cid, chunk) in chunksMap) {
+            if (chunk.src != "man" && !cid.startsWith("man:")) continue
+            val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: continue
+            arr.forEachIndexed { idx, el ->
+                val row = el.jsonArray
+                val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: return@forEachIndexed
+                val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
+                if (tid in targetTids && ts >= bestTs) {
+                    bestTs = ts
+                    bestChunkId = cid
+                    bestIdx = idx
+                }
+            }
+        }
+
+        val cid = bestChunkId ?: return@withContext false
+        val chunk = chunksMap[cid] ?: return@withContext false
+        val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: return@withContext false
+        val kept = mutableListOf<Triple<Long, Long, String>>()
+        arr.forEachIndexed { idx, el ->
+            if (idx == bestIdx) return@forEachIndexed
+            val row = el.jsonArray
+            val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: return@forEachIndexed
+            val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
+            val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
+            kept.add(Triple(ts, ms, tid))
+        }
+        val dataStr = buildJsonArray {
+            for ((ts, ms, tid) in kept) {
+                add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(ms)); add(JsonPrimitive(tid)) })
+            }
+        }.toString()
+        val nowMs = System.currentTimeMillis()
+        val ce = ChunkEntity(cid, "man", dataStr, kept.size, nowMs)
+        chunksMap[cid] = ce.toRecord()
+        dao.upsertChunks(listOf(ce))
+        writeAndSync("chunks", cid, mapOf("id" to cid, "src" to "man", "data" to dataStr, "n" to kept.size))
+        rebuildModel()
+        true
+    }
+
+    fun manualPlayCountForSong(songId: String): Int {
+        val model = _state.value.model
+        val canonSid = model.songOf[songId] ?: songId
+        val targetTids = (model.songs[canonSid]?.versions.orEmpty() + listOf(songId, canonSid)).toSet()
+        var cnt = 0
+        for ((cid, chunk) in chunksMap) {
+            if (chunk.src != "man" && !cid.startsWith("man:")) continue
+            val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: continue
+            for (el in arr) {
+                val tid = el.jsonArray.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
+                if (tid in targetTids) cnt++
+            }
+        }
+        return cnt
     }
 
     // ==================== LAST.FM SCROBBLE SYNC ====================

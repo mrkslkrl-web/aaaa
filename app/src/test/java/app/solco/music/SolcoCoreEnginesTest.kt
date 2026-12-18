@@ -575,6 +575,66 @@ class SolcoCoreEnginesTest {
         assertEquals(2, stats.artist.size)
         assertTrue(model.unresolved.isEmpty())
     }
+
+    @Test
+    fun manualPlaysChunk_countedForTracksAlbumsAndAllFeaturingArtistsWithoutDedup() {
+        val art1 = "1111111111111111111111"
+        val art2 = "2222222222222222222222"
+        val al1 = "aaaaaaaaaaaaaaaaaaaaaa"
+        val t1 = "ttttttttttttttttttttt1"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(
+                art1 to ArtistRecord(art1, "MACE", null, "ok"),
+                art2 to ArtistRecord(art2, "Noyz Narcos", null, "ok")
+            ),
+            albums = mapOf(
+                al1 to AlbumRecord(al1, "OBE", "album", 1, "2021-02-05", null, """[["$art1","MACE"]]""", """["$t1"]""", "ok")
+            ),
+            tracks = mapOf(
+                t1 to TrackRecord(t1, "Calma", al1, 210_000L, null, """[["$art1","MACE"],["$art2","Noyz Narcos"]]""", null, "ok")
+            ),
+            chunks = mapOf(
+                // 1 Spotify play + 2 manual plays at nearly the same timestamp -> ALL 3 MUST count!
+                "sp:2026-12" to ChunkRecord("sp:2026-12", "sp", """[[1700050210,210000,"$t1"]]""", 1),
+                "man:2026-12" to ChunkRecord("man:2026-12", "man", """[[1700050005,210000,"$t1"],[1700050010,210000,"$t1"]]""", 2)
+            )
+        )
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+
+        assertEquals(3, stats.totalPlays)
+        assertEquals(3L * 210_000L, stats.totalMs)
+        assertEquals(3, stats.artist[art1]?.plays)
+        assertEquals(3, stats.artist[art2]?.plays)
+        assertEquals(3, stats.album[al1]?.totalPlays)
+        assertEquals(3L * 210_000L, stats.album[al1]?.ms)
+    }
+
+    @Test
+    fun uwuFufuBracket_supportsArbitraryNonPowerOfTwoAndLargeCounts() {
+        for (count in listOf(5, 13, 47, 150)) {
+            val ids = (1..count).map { "item_$it" }
+            val seed = ModelEngine.buildBracketSeed(ids, shuffle = false)
+            var t = UwuTournament(id = "t_$count", name = "Test $count", kind = "artist", seed = seed, picks = emptyList())
+            var steps = 0
+            while (true) {
+                val st = ModelEngine.evaluateBracket(t)
+                if (st.done) {
+                    assertNotNull(st.champion)
+                    // Every N-entrant single-elimination bracket takes EXACTLY N - 1 matches!
+                    assertEquals(count - 1, steps)
+                    assertEquals(count - 1, st.eliminatedAtSize.size)
+                    // Exactly 1 runner-up eliminated at the final (round size 2)
+                    assertEquals(1, st.eliminatedAtSize.values.count { it == 2 })
+                    break
+                }
+                assertNotNull(st.a)
+                assertNotNull(st.b)
+                t = t.copy(picks = t.picks + 0)
+                steps++
+            }
+        }
+    }
 }
 
 
