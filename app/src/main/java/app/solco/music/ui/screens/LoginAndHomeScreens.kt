@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -30,6 +32,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Album
@@ -58,6 +61,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +79,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.solco.music.data.remote.MusicApiClients
 import app.solco.music.data.repository.SolcoUiSnapshot
 import app.solco.music.domain.ModelEngine
@@ -111,6 +118,9 @@ fun LoginScreen(vm: SolcoViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -241,8 +251,16 @@ fun LoginScreen(vm: SolcoViewModel) {
                         }
                         if (!isRegister) {
                             TextButton(onClick = {
-                                if (email.isBlank()) error = "Scrivi prima la tua email"
-                                else vm.sendPasswordReset(email) { info = it }
+                                error = null; info = null
+                                if (email.isBlank()) {
+                                    error = "Scrivi prima la tua email"
+                                } else {
+                                    vm.sendPasswordReset(
+                                        email = email,
+                                        onSuccess = { info = it; error = null },
+                                        onError = { error = it; info = null }
+                                    )
+                                }
                             }) {
                                 Text("Password dimenticata?", color = SolcoColors.TextSecondary)
                             }
@@ -277,8 +295,14 @@ fun HomeScreen(
         ModelEngine.computeGoalProgress(activeReviews, "track", state.goalsConfig)
     }
     val todayDate = MusicApiClients.todayDate()
-    val todayReleasesCount = remember(state.releases) { state.releases.count { it.date == todayDate } }
+    val todayReleasesCount = remember(state.releases, todayDate) { state.releases.count { it.date == todayDate } }
     val unresolvedCount = state.model.unresolved.size
+
+    val realAlbumCount = remember(state.statsAll.album, state.model.albums) {
+        state.statsAll.album.keys.count { id ->
+            state.model.albums[id]?.let { a -> a.aliasOf == null && a.total >= ModelEngine.ALBUM_MIN_TRACKS } == true
+        }
+    }
 
     // Recent plays (latest 12 real plays in reverse chronological order!)
     val recentPlays = remember(state.model.plays, state.model.songs) {
@@ -325,9 +349,20 @@ fun HomeScreen(
     }
 
     var showAllRecent by remember { mutableStateOf(false) }
+    var openingRelease by remember { mutableStateOf(false) }
     val homeCtx = androidx.compose.ui.platform.LocalContext.current
-    val hasDirectPerm = remember(state.lastSyncMs) {
-        app.solco.music.service.ScrobblerPrefs.hasNotificationListenerPermission(homeCtx)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasDirectPerm by remember {
+        mutableStateOf(app.solco.music.service.ScrobblerPrefs.hasNotificationListenerPermission(homeCtx))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasDirectPerm = app.solco.music.service.ScrobblerPrefs.hasNotificationListenerPermission(homeCtx)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
     val listenerConnected by app.solco.music.service.LocalScrobbleBus.isConnected.collectAsState()
 
@@ -361,8 +396,8 @@ fun HomeScreen(
                             state.syncing -> "Sincronizzo ascolti…"
                             state.matching -> "Collego brani (${state.matchProgress})…"
                             state.refreshingPhotos -> "Aggiorno foto artisti (${state.photoProgress})…"
-                            state.lastSyncMs > 0L -> "Aggiornato ${formatRelativeSec(state.lastSyncMs / 1000L)}"
                             state.error != null -> state.error
+                            state.lastSyncMs > 0L -> "Aggiornato ${formatRelativeSec(state.lastSyncMs / 1000L)}"
                             else -> "${formatInt(state.statsAll.totalPlays)} ascolti totali"
                         }
                         Text(
@@ -478,7 +513,7 @@ fun HomeScreen(
                             color = SolcoColors.AccentCyan
                         )
                         Text(
-                            text = "${formatInt(st.album.size)} album · ${formatInt(st.song.size)} brani",
+                            text = "${formatInt(realAlbumCount)} album · ${formatInt(st.song.size)} brani",
                             fontSize = 11.sp,
                             color = SolcoColors.TextSecondary
                         )
@@ -697,8 +732,13 @@ fun HomeScreen(
                             Column(
                                 modifier = Modifier
                                     .width(74.dp)
-                                    .clickable {
-                                        vm.openReleaseAlbum(rel) { alId -> onNavigate("album/$alId") }
+                                    .clickable(enabled = !openingRelease) {
+                                        openingRelease = true
+                                        vm.openReleaseAlbum(
+                                            item = rel,
+                                            onOpenAlbumId = { alId -> onNavigate("album/$alId") },
+                                            onFinished = { openingRelease = false }
+                                        )
                                     },
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {

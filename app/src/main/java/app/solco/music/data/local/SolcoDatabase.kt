@@ -10,6 +10,7 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.withTransaction
 import app.solco.music.data.model.AlbumRecord
 import app.solco.music.data.model.ArtistRecord
 import app.solco.music.data.model.ChunkRecord
@@ -204,6 +205,12 @@ interface SolcoDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertReviews(items: List<ReviewEntity>)
 
+    @Query("SELECT * FROM names WHERE id = :id LIMIT 1")
+    suspend fun getNameById(id: String): NameEntity?
+
+    @Query("SELECT * FROM chunks WHERE id = :id LIMIT 1")
+    suspend fun getChunkById(id: String): ChunkEntity?
+
     @Query("SELECT * FROM sync_meta")
     suspend fun getAllMeta(): List<SyncMetaEntity>
 
@@ -219,8 +226,8 @@ interface SolcoDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun enqueueOutbox(item: OutboxEntity)
 
-    @Query("DELETE FROM outbox WHERE opKey = :opKey")
-    suspend fun deleteOutbox(opKey: String)
+    @Query("DELETE FROM outbox WHERE opKey = :opKey AND createdAt <= :createdAt")
+    suspend fun deleteOutboxIfNotNewer(opKey: String, createdAt: Long)
 
     @Query("SELECT * FROM releases_cache ORDER BY date DESC")
     suspend fun getReleases(): List<ReleaseCacheEntity>
@@ -276,18 +283,20 @@ abstract class SolcoDatabase : RoomDatabase() {
     abstract fun dao(): SolcoDao
 
     suspend fun clearAllUserTables() {
-        val d = dao()
-        d.clearKv()
-        d.clearChunks()
-        d.clearNames()
-        d.clearTracks()
-        d.clearAlbums()
-        d.clearArtists()
-        d.clearNotes()
-        d.clearReviews()
-        d.clearMeta()
-        d.clearOutbox()
-        d.clearReleases()
+        this.withTransaction {
+            val d = dao()
+            d.clearKv()
+            d.clearChunks()
+            d.clearNames()
+            d.clearTracks()
+            d.clearAlbums()
+            d.clearArtists()
+            d.clearNotes()
+            d.clearReviews()
+            d.clearMeta()
+            d.clearOutbox()
+            d.clearReleases()
+        }
     }
 
     companion object {

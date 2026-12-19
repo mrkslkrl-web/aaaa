@@ -48,6 +48,7 @@ import app.solco.music.domain.RatingEngine
 import app.solco.music.domain.RawStoreSnapshot
 import app.solco.music.domain.TextNormalizer
 import coil.imageLoader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -77,6 +78,9 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipInputStream
 
 data class SolcoUiSnapshot(
@@ -100,58 +104,71 @@ data class SolcoUiSnapshot(
 ) {
     private val json get() = SolcoRepository.json
 
-    val lastFmConfig: LastFmConfig
-        get() = kv["cfg.lastfm"]?.vJson?.let { runCatching { json.decodeFromString<LastFmConfig>(it) }.getOrNull() }
+    val lastFmConfig: LastFmConfig by lazy {
+        kv["cfg.lastfm"]?.vJson?.let { runCatching { json.decodeFromString<LastFmConfig>(it) }.getOrNull() }
             ?: LastFmConfig()
+    }
 
-    val listenBrainzConfig: app.solco.music.data.model.ListenBrainzConfig
-        get() = kv["cfg.lb"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzConfig>(it) }.getOrNull() }
+    val listenBrainzConfig: app.solco.music.data.model.ListenBrainzConfig by lazy {
+        kv["cfg.lb"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzConfig>(it) }.getOrNull() }
             ?: app.solco.music.data.model.ListenBrainzConfig()
+    }
 
-    val spotifyConfig: SpotifyConfig
-        get() = kv["cfg.spotify"]?.vJson?.let { runCatching { json.decodeFromString<SpotifyConfig>(it) }.getOrNull() }
+    val spotifyConfig: SpotifyConfig by lazy {
+        kv["cfg.spotify"]?.vJson?.let { runCatching { json.decodeFromString<SpotifyConfig>(it) }.getOrNull() }
             ?: SpotifyConfig()
+    }
 
-    val nowPlaying: NowPlaying?
-        get() = localNowPlaying
+    val nowPlaying: NowPlaying? by lazy {
+        localNowPlaying
             ?: kv["lb.now"]?.vJson?.let { runCatching { json.decodeFromString<NowPlaying>(it) }.getOrNull() }
             ?: kv["lfm.now"]?.vJson?.let { runCatching { json.decodeFromString<NowPlaying>(it) }.getOrNull() }
+    }
 
-    val listenBrainzProfile: app.solco.music.data.model.ListenBrainzProfile?
-        get() = kv["lb.profile"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzProfile>(it) }.getOrNull() }
+    val listenBrainzProfile: app.solco.music.data.model.ListenBrainzProfile? by lazy {
+        kv["lb.profile"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzProfile>(it) }.getOrNull() }
+    }
 
-    val listenBrainzStatus: app.solco.music.data.model.ListenBrainzSyncStatus?
-        get() = kv["lb.status"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzSyncStatus>(it) }.getOrNull() }
+    val listenBrainzStatus: app.solco.music.data.model.ListenBrainzSyncStatus? by lazy {
+        kv["lb.status"]?.vJson?.let { runCatching { json.decodeFromString<app.solco.music.data.model.ListenBrainzSyncStatus>(it) }.getOrNull() }
+    }
 
-    val lastFmProfile: LastFmProfile?
-        get() = kv["lfm.profile"]?.vJson?.let { runCatching { json.decodeFromString<LastFmProfile>(it) }.getOrNull() }
+    val lastFmProfile: LastFmProfile? by lazy {
+        kv["lfm.profile"]?.vJson?.let { runCatching { json.decodeFromString<LastFmProfile>(it) }.getOrNull() }
+    }
 
-    val lastFmStatus: LastFmSyncStatus?
-        get() = kv["lfm.status"]?.vJson?.let { runCatching { json.decodeFromString<LastFmSyncStatus>(it) }.getOrNull() }
+    val lastFmStatus: LastFmSyncStatus? by lazy {
+        kv["lfm.status"]?.vJson?.let { runCatching { json.decodeFromString<LastFmSyncStatus>(it) }.getOrNull() }
+    }
 
-    val goalsConfig: GoalsConfig
-        get() = kv["goals"]?.vJson?.let { runCatching { json.decodeFromString<GoalsConfig>(it) }.getOrNull() }
+    val goalsConfig: GoalsConfig by lazy {
+        kv["goals"]?.vJson?.let { runCatching { json.decodeFromString<GoalsConfig>(it) }.getOrNull() }
             ?: GoalsConfig(
                 album = app.solco.music.data.model.GoalRule(LocalDate.now().toString(), 1),
                 track = app.solco.music.data.model.GoalRule(LocalDate.now().toString(), 1)
             )
+    }
 
-    val showCalculatedAlbumScore: Boolean
-        get() = kv["ui.albumScore"]?.vJson?.trim() != "false"
+    val showCalculatedAlbumScore: Boolean by lazy {
+        kv["ui.albumScore"]?.vJson?.trim() != "false"
+    }
 
-    val savedReleases: List<ReleaseItem>
-        get() = kv["releases.saved"]?.vJson?.let { runCatching { json.decodeFromString<List<ReleaseItem>>(it) }.getOrNull() }
+    val savedReleases: List<ReleaseItem> by lazy {
+        kv["releases.saved"]?.vJson?.let { runCatching { json.decodeFromString<List<ReleaseItem>>(it) }.getOrNull() }
             ?: emptyList()
+    }
 
-    val tournaments: List<UwuTournament>
-        get() = kv.values
+    val tournaments: List<UwuTournament> by lazy {
+        kv.values
             .filter { it.k.startsWith("uwu:") && it.vJson != "null" && it.vJson.isNotBlank() }
             .mapNotNull { runCatching { json.decodeFromString<UwuTournament>(it.vJson) }.getOrNull() }
             .sortedByDescending { it.updated.coerceAtLeast(it.created) }
+    }
 
-    val topMap: Map<String, Map<String, Int>>
-        get() = kv["top"]?.vJson?.let { runCatching { json.decodeFromString<Map<String, Map<String, Int>>>(it) }.getOrNull() }
+    val topMap: Map<String, Map<String, Int>> by lazy {
+        kv["top"]?.vJson?.let { runCatching { json.decodeFromString<Map<String, Map<String, Int>>>(it) }.getOrNull() }
             ?: emptyMap()
+    }
 }
 
 data class ImportSummary(
@@ -163,37 +180,73 @@ data class ImportSummary(
 )
 
 class SolcoRepository(
-    private val context: Context,
-    private val db: SolcoDatabase = SolcoDatabase.getInstance(context),
-    val firebase: FirebaseRestClient = FirebaseRestClient(context),
+    context: Context,
+    private val db: SolcoDatabase = SolcoDatabase.getInstance(context.applicationContext),
+    val firebase: FirebaseRestClient = FirebaseRestClient(context.applicationContext),
     val musicApi: MusicApiClients = MusicApiClients()
 ) {
+    private val context: Context = context.applicationContext
+
     companion object {
-        val json = Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = true }
+        val json = Json {
+            ignoreUnknownKeys = true
+            isLenient = true
+            encodeDefaults = true
+            coerceInputValues = true
+        }
         private val ALL_COLLECTIONS = listOf("kv", "chunks", "names", "tracks", "albums", "artists", "notes", "reviews")
+
+        @Volatile
+        private var INSTANCE: SolcoRepository? = null
+
+        fun getInstance(context: Context): SolcoRepository =
+            INSTANCE ?: synchronized(this) {
+                INSTANCE ?: SolcoRepository(context.applicationContext).also { INSTANCE = it }
+            }
     }
 
     private val dao = db.dao()
     private val syncMutex = Mutex()
     private val lbSyncMutex = Mutex()
+    private val outboxMutex = Mutex()
+    private val userWriteMutex = Mutex()
     private val unresolvedMatcherMutex = Mutex()
     private val stubResolverMutex = Mutex()
+    private val photoRefreshMutex = Mutex()
     private val releaseMutex = Mutex()
-    private val periodCache = HashMap<String, PeriodStats>()
-    private val enrichedDzIds = HashSet<String>()
+    private val activeMatchers = AtomicInteger(0)
+    private val sessionEpoch = AtomicLong(0L)
+
+    @Volatile
+    private var periodCachePair: Pair<SolcoModel, ConcurrentHashMap<String, PeriodStats>> =
+        SolcoModel() to ConcurrentHashMap()
+
+    private val enrichedDzIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private val _state = MutableStateFlow(SolcoUiSnapshot())
     val state: StateFlow<SolcoUiSnapshot> = _state.asStateFlow()
 
-    // In-memory mirrors for ultra-fast rebuilds
-    private var kvMap = LinkedHashMap<String, KvRecord>()
-    private var chunksMap = LinkedHashMap<String, ChunkRecord>()
-    private var namesMap = LinkedHashMap<String, NameRecord>()
-    private var tracksMap = LinkedHashMap<String, TrackRecord>()
-    private var albumsMap = LinkedHashMap<String, AlbumRecord>()
-    private var artistsMap = LinkedHashMap<String, ArtistRecord>()
-    private var notesMap = LinkedHashMap<String, NoteRecord>()
-    private var reviewsMap = LinkedHashMap<String, ReviewRecord>()
+    // Thread-safe in-memory mirrors for ultra-fast rebuilds across IO/Main threads
+    private val kvMap = ConcurrentHashMap<String, KvRecord>()
+    private val chunksMap = ConcurrentHashMap<String, ChunkRecord>()
+    private val namesMap = ConcurrentHashMap<String, NameRecord>()
+    private val tracksMap = ConcurrentHashMap<String, TrackRecord>()
+    private val albumsMap = ConcurrentHashMap<String, AlbumRecord>()
+    private val artistsMap = ConcurrentHashMap<String, ArtistRecord>()
+    private val notesMap = ConcurrentHashMap<String, NoteRecord>()
+    private val reviewsMap = ConcurrentHashMap<String, ReviewRecord>()
+
+    private fun enterMatcher(initialProgress: String) {
+        activeMatchers.incrementAndGet()
+        _state.update { it.copy(matching = true, matchProgress = initialProgress) }
+    }
+
+    private fun exitMatcher() {
+        val remaining = activeMatchers.decrementAndGet().coerceAtLeast(0)
+        if (remaining == 0) {
+            _state.update { it.copy(matching = false, matchProgress = "") }
+        }
+    }
 
     suspend fun boot() = withContext(Dispatchers.IO) {
         val session = firebase.currentSession()
@@ -221,9 +274,11 @@ class SolcoRepository(
     }
 
     private suspend fun onAuthenticated(session: AuthSession) = withContext(Dispatchers.IO) {
+        sessionEpoch.incrementAndGet()
         val prevUid = dao.getMeta("uid")
         if (prevUid != null && prevUid != session.uid) {
             db.clearAllUserTables()
+            enrichedDzIds.clear()
         }
         dao.putMeta(SyncMetaEntity("uid", session.uid))
         loadLocalIntoMemory(session)
@@ -232,27 +287,38 @@ class SolcoRepository(
     }
 
     suspend fun signOut() = withContext(Dispatchers.IO) {
+        sessionEpoch.incrementAndGet()
         firebase.signOut()
         db.clearAllUserTables()
         kvMap.clear(); chunksMap.clear(); namesMap.clear(); tracksMap.clear()
         albumsMap.clear(); artistsMap.clear(); notesMap.clear(); reviewsMap.clear()
-        periodCache.clear()
+        enrichedDzIds.clear()
+        periodCachePair = SolcoModel() to ConcurrentHashMap()
         _state.value = SolcoUiSnapshot(phase = "login")
     }
 
     private suspend fun loadLocalIntoMemory(session: AuthSession) {
-        kvMap = LinkedHashMap(dao.getAllKv().associate { it.k to it.toRecord() })
-        chunksMap = LinkedHashMap(dao.getAllChunks().associate { it.id to it.toRecord() })
-        namesMap = LinkedHashMap(dao.getAllNames().associate { it.id to it.toRecord() })
-        tracksMap = LinkedHashMap(dao.getAllTracks().associate { it.id to it.toRecord() })
-        albumsMap = LinkedHashMap(dao.getAllAlbums().associate { it.id to it.toRecord() })
-        artistsMap = LinkedHashMap(dao.getAllArtists().associate { it.id to it.toRecord() })
-        notesMap = LinkedHashMap(dao.getAllNotes().associate { it.id to it.toRecord() })
-        reviewsMap = LinkedHashMap(dao.getAllReviews().associate { it.id to it.toRecord() })
+        val kvs = dao.getAllKv().associate { it.k to it.toRecord() }
+        val chs = dao.getAllChunks().associate { it.id to it.toRecord() }
+        val nms = dao.getAllNames().associate { it.id to it.toRecord() }
+        val trs = dao.getAllTracks().associate { it.id to it.toRecord() }
+        val als = dao.getAllAlbums().associate { it.id to it.toRecord() }
+        val ars = dao.getAllArtists().associate { it.id to it.toRecord() }
+        val nts = dao.getAllNotes().associate { it.id to it.toRecord() }
+        val rvs = dao.getAllReviews().associate { it.id to it.toRecord() }
+
+        kvMap.clear(); kvMap.putAll(kvs)
+        chunksMap.clear(); chunksMap.putAll(chs)
+        namesMap.clear(); namesMap.putAll(nms)
+        tracksMap.clear(); tracksMap.putAll(trs)
+        albumsMap.clear(); albumsMap.putAll(als)
+        artistsMap.clear(); artistsMap.putAll(ars)
+        notesMap.clear(); notesMap.putAll(nts)
+        reviewsMap.clear(); reviewsMap.putAll(rvs)
 
         val cachedReleases = dao.getReleases().mapNotNull {
             runCatching { json.decodeFromString<ReleaseItem>(it.payloadJson) }.getOrNull()
-        }
+        }.distinctBy { it.id }
         rebuildModel(extraReleases = cachedReleases, email = session.email)
     }
 
@@ -270,58 +336,77 @@ class SolcoRepository(
             reviews = reviewsMap.toMap()
         )
         val model = ModelEngine.buildModel(raw)
-        periodCache.clear()
         val statsAll = ModelEngine.computeStats(model, "all")
-        periodCache["all"] = statsAll
+        val freshCache = ConcurrentHashMap<String, PeriodStats>()
+        freshCache["all"] = statsAll
+        periodCachePair = model to freshCache
         _state.update { cur ->
             cur.copy(
                 userEmail = email,
                 model = model,
                 statsAll = statsAll,
-                reviews = reviewsMap.toMap(),
+                reviews = raw.reviews,
                 notes = notesMap.toMap(),
-                kv = kvMap.toMap(),
+                kv = raw.kv,
                 releases = extraReleases ?: cur.releases
             )
         }
     }
 
     fun statsForPeriod(periodKey: String): PeriodStats {
-        return periodCache.getOrPut(periodKey) {
-            ModelEngine.computeStats(_state.value.model, periodKey)
+        val curModel = _state.value.model
+        val (cachedModel, cacheMap) = periodCachePair
+        if (cachedModel === curModel) {
+            return cacheMap.getOrPut(periodKey) { ModelEngine.computeStats(curModel, periodKey) }
         }
+        return ModelEngine.computeStats(curModel, periodKey)
     }
 
     // ==================== FIRESTORE SYNC & OUTBOX ====================
 
     suspend fun syncAll(runMatcher: Boolean = true) = withContext(Dispatchers.IO) {
         if (firebase.currentSession() == null) return@withContext
+        val startEpoch = sessionEpoch.get()
         syncMutex.withLock {
+            if (sessionEpoch.get() != startEpoch || firebase.currentSession() == null) return@withLock
             _state.update { it.copy(syncing = true, error = null) }
             try {
                 flushOutbox()
                 pullAllFromFirestore()
+                if (sessionEpoch.get() != startEpoch) return@withLock
                 rebuildModel()
-                // Sync ListenBrainz if configured (100% free & native with Melo!)
+                // Sync ListenBrainz if configured (guarded by lbSyncMutex so boot & 15s poll never race!)
                 val lbCfg = _state.value.listenBrainzConfig
                 if (lbCfg.user.isNotBlank()) {
-                    runCatching { syncListenBrainz(lbCfg, maxPages = 15) }.onFailure { err ->
-                        runCatching {
-                            putKv(
-                                "lb.status",
-                                json.encodeToString(
-                                    app.solco.music.data.model.ListenBrainzSyncStatus(
-                                        ok = false, at = System.currentTimeMillis(), added = 0, error = err.message
+                    lbSyncMutex.withLock {
+                        if (sessionEpoch.get() == startEpoch) {
+                            try {
+                                syncListenBrainz(lbCfg, maxPages = 15)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (err: Exception) {
+                                runCatching {
+                                    putKv(
+                                        "lb.status",
+                                        json.encodeToString(
+                                            app.solco.music.data.model.ListenBrainzSyncStatus(
+                                                ok = false, at = System.currentTimeMillis(), added = 0, error = err.message
+                                            )
+                                        )
                                     )
-                                )
-                            )
+                                }
+                            }
                         }
                     }
                 }
                 // Sync Last.fm if configured (isolated so a Last.fm server outage never breaks Solco sync!)
                 val lfmCfg = _state.value.lastFmConfig
-                if (lfmCfg.user.isNotBlank() && lfmCfg.key.isNotBlank()) {
-                    runCatching { syncLastFm(lfmCfg) }.onFailure { err ->
+                if (lfmCfg.user.isNotBlank() && lfmCfg.key.isNotBlank() && sessionEpoch.get() == startEpoch) {
+                    try {
+                        syncLastFm(lfmCfg)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (err: Exception) {
                         runCatching {
                             putKv(
                                 "lfm.status",
@@ -332,14 +417,20 @@ class SolcoRepository(
                         }
                     }
                 }
-                _state.update { it.copy(lastSyncMs = System.currentTimeMillis(), error = null) }
+                if (sessionEpoch.get() == startEpoch) {
+                    _state.update { it.copy(lastSyncMs = System.currentTimeMillis(), error = null) }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.update { it.copy(error = e.message ?: "Errore sincronizzazione") }
+                if (sessionEpoch.get() == startEpoch) {
+                    _state.update { it.copy(error = e.message ?: "Errore sincronizzazione") }
+                }
             } finally {
                 _state.update { it.copy(syncing = false) }
             }
         }
-        if (runMatcher) {
+        if (runMatcher && sessionEpoch.get() == startEpoch) {
             runSmartMatcher(maxItems = 150)
         }
     }
@@ -350,41 +441,58 @@ class SolcoRepository(
      */
     suspend fun syncLastFmQuick() = withContext(Dispatchers.IO) {
         if (_state.value.phase != "ready") return@withContext
+        val startEpoch = sessionEpoch.get()
         // Always pick up any direct scrobbles OR background-synced ListenBrainz chunks written to Room!
         ingestLocalScrobblesFromDb(runMatcher = false, flushCloud = false)
 
-        if (firebase.currentSession() == null) return@withContext
+        if (firebase.currentSession() == null || sessionEpoch.get() != startEpoch) return@withContext
         val lbCfg = _state.value.listenBrainzConfig
         val lfmCfg = _state.value.lastFmConfig
         val hasLb = lbCfg.user.isNotBlank()
         val hasLfm = lfmCfg.user.isNotBlank() && lfmCfg.key.isNotBlank()
 
         var lbAddedAny = false
-        if (hasLb && !lbSyncMutex.isLocked) {
-            lbSyncMutex.withLock {
+        if (hasLb && lbSyncMutex.tryLock()) {
+            try {
                 val beforeUnresolved = _state.value.model.unresolved.size
-                runCatching {
+                try {
                     syncListenBrainz(lbCfg, maxPages = 2)
-                    _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
+                    if (sessionEpoch.get() == startEpoch) {
+                        _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Silent background poll retry
                 }
                 if (_state.value.model.unresolved.size > beforeUnresolved) {
                     lbAddedAny = true
                 }
+            } finally {
+                lbSyncMutex.unlock()
             }
             if (lbAddedAny || _state.value.model.unresolved.isNotEmpty()) {
                 resolveUnresolvedTracksOnly(maxItems = 80)
             }
         }
 
-        if (hasLfm && !syncMutex.isLocked) {
+        if (hasLfm && syncMutex.tryLock()) {
             var hasNewLfmUnresolved = false
-            syncMutex.withLock {
+            try {
                 val beforeUnresolved = _state.value.model.unresolved.size
-                runCatching {
+                try {
                     syncLastFm(lfmCfg, maxPages = 2)
-                    _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
+                    if (sessionEpoch.get() == startEpoch) {
+                        _state.update { it.copy(lastSyncMs = System.currentTimeMillis()) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Silent background poll retry
                 }
                 hasNewLfmUnresolved = _state.value.model.unresolved.size > beforeUnresolved
+            } finally {
+                syncMutex.unlock()
             }
             if (hasNewLfmUnresolved || _state.value.model.unresolved.isNotEmpty()) {
                 resolveUnresolvedTracksOnly(maxItems = 80)
@@ -400,12 +508,20 @@ class SolcoRepository(
      */
     suspend fun syncListenBrainzBackground() = withContext(Dispatchers.IO) {
         val session = firebase.currentSession() ?: return@withContext
-        loadLocalIntoMemory(session)
-        _state.update { it.copy(phase = "ready", userEmail = session.email) }
+        if (_state.value.phase != "ready") {
+            loadLocalIntoMemory(session)
+            _state.update { it.copy(phase = "ready", userEmail = session.email) }
+        }
         val lbCfg = _state.value.listenBrainzConfig
         if (lbCfg.user.isBlank()) return@withContext
         lbSyncMutex.withLock {
-            runCatching { syncListenBrainz(lbCfg, maxPages = 3) }
+            try {
+                syncListenBrainz(lbCfg, maxPages = 3)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Silent background retry
+            }
         }
         if (_state.value.model.unresolved.isNotEmpty()) {
             resolveUnresolvedTracksOnly(maxItems = 60)
@@ -441,10 +557,31 @@ class SolcoRepository(
                 changed = true
             }
         }
+        for (ae in dao.getAllAlbums()) {
+            val cur = albumsMap[ae.id]
+            if (cur == null || ae.u > cur.u) {
+                albumsMap[ae.id] = ae.toRecord()
+                changed = true
+            }
+        }
+        for (ar in dao.getAllArtists()) {
+            val cur = artistsMap[ar.id]
+            if (cur == null || ar.u > cur.u) {
+                artistsMap[ar.id] = ar.toRecord()
+                changed = true
+            }
+        }
+        for (kv in dao.getAllKv()) {
+            val cur = kvMap[kv.k]
+            if (cur == null || kv.u > cur.u) {
+                kvMap[kv.k] = kv.toRecord()
+                changed = true
+            }
+        }
         for (ce in dao.getAllChunks()) {
             if (ce.src == "loc" || ce.id.startsWith("loc:") || ce.src == "lb" || ce.id.startsWith("lb:")) {
                 val cur = chunksMap[ce.id]
-                if (cur == null || ce.u > cur.u || ce.n != cur.n) {
+                if (cur == null || ce.u > cur.u || (ce.u == cur.u && ce.n > cur.n)) {
                     chunksMap[ce.id] = ce.toRecord()
                     changed = true
                 }
@@ -462,16 +599,84 @@ class SolcoRepository(
         }
     }
 
-    private suspend fun flushOutbox() {
+    private suspend fun flushOutbox() = outboxMutex.withLock {
         val pending = dao.getOutbox()
         for (op in pending) {
-            val map = runCatching { jsonStringToAnyMap(op.payloadJson) }.getOrNull() ?: continue
-            firebase.setDocument(op.collection, op.docId, map)
-            dao.deleteOutbox(op.opKey)
+            val map = runCatching { jsonStringToAnyMap(op.payloadJson) }.getOrNull()
+            if (map == null) {
+                // Corrupt payload: remove so it never blocks the queue forever
+                dao.deleteOutboxIfNotNewer(op.opKey, op.createdAt)
+                continue
+            }
+            try {
+                firebase.setDocument(op.collection, op.docId, map)
+                dao.deleteOutboxIfNotNewer(op.opKey, op.createdAt)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Keep op in outbox for retry, but don't block other independent ops
+            }
+        }
+    }
+
+    private fun mergeChunkDataJson(src: String, localJson: String?, remoteJson: String): Pair<String, Int> {
+        if (localJson.isNullOrBlank() || src == "man") {
+            val remoteCount = runCatching { (json.parseToJsonElement(remoteJson) as? JsonArray)?.size ?: 0 }.getOrDefault(0)
+            return remoteJson to remoteCount
+        }
+        return runCatching {
+            val localArr = json.parseToJsonElement(localJson) as? JsonArray ?: return remoteJson to 0
+            val remoteArr = json.parseToJsonElement(remoteJson) as? JsonArray ?: return localJson to localArr.size
+            if (src == "sp") {
+                val seen = HashSet<String>()
+                val merged = mutableListOf<Triple<Long, Long, String>>()
+                fun addAll(arr: JsonArray) {
+                    for (el in arr) {
+                        val row = el as? JsonArray ?: continue
+                        val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                        val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
+                        val ref = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
+                        if (seen.add("$ts|$ms|$ref")) merged.add(Triple(ts, ms, ref))
+                    }
+                }
+                addAll(remoteArr)
+                addAll(localArr)
+                merged.sortBy { it.first }
+                val outStr = buildJsonArray {
+                    for ((ts, ms, ref) in merged) {
+                        add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(ms)); add(JsonPrimitive(ref)) })
+                    }
+                }.toString()
+                outStr to merged.size
+            } else {
+                val seen = HashSet<String>()
+                val merged = mutableListOf<Pair<Long, String>>()
+                fun addAll(arr: JsonArray) {
+                    for (el in arr) {
+                        val row = el as? JsonArray ?: continue
+                        val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                        val nid = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+                        if (seen.add("$ts:$nid")) merged.add(ts to nid)
+                    }
+                }
+                addAll(remoteArr)
+                addAll(localArr)
+                merged.sortBy { it.first }
+                val outStr = buildJsonArray {
+                    for ((ts, nid) in merged) {
+                        add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(nid)) })
+                    }
+                }.toString()
+                outStr to merged.size
+            }
+        }.getOrElse {
+            val cnt = runCatching { (json.parseToJsonElement(remoteJson) as? JsonArray)?.size ?: 0 }.getOrDefault(0)
+            remoteJson to cnt
         }
     }
 
     private suspend fun pullAllFromFirestore() {
+        val pendingOutboxKeys = dao.getOutbox().map { it.opKey }.toHashSet()
         for (col in ALL_COLLECTIONS) {
             val cursorKey = "cursor:$col"
             val sinceMs = dao.getMeta(cursorKey)?.toLongOrNull() ?: 0L
@@ -482,18 +687,20 @@ class SolcoRepository(
                 "kv" -> {
                     val list = docs.mapNotNull { d ->
                         val k = (d["k"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
+                        if ("kv:$k" in pendingOutboxKeys) return@mapNotNull null
                         val vStr = anyToJsonString(d["v"])
                         KvEntity(k, vStr, u).also { kvMap[k] = it.toRecord() }
                     }
-                    dao.upsertKv(list)
+                    if (list.isNotEmpty()) dao.upsertKv(list)
                 }
                 "chunks" -> {
                     val list = docs.mapNotNull { d ->
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
+                        if ("chunks:$id" in pendingOutboxKeys) return@mapNotNull null
                         val src = (d["src"] as? String) ?: when {
                             id.startsWith("sp") -> "sp"
                             id.startsWith("man:") -> "man"
@@ -501,17 +708,20 @@ class SolcoRepository(
                             id.startsWith("lb:") -> "lb"
                             else -> "lfm"
                         }
-                        val dataStr = (d["data"] as? String) ?: anyToJsonString(d["data"])
-                        val n = (d["n"] as? Number)?.toInt() ?: 0
-                        ChunkEntity(id, src, dataStr, n, u).also { chunksMap[id] = it.toRecord() }
+                        val remoteDataStr = (d["data"] as? String) ?: anyToJsonString(d["data"])
+                        val localDataStr = chunksMap[id]?.dataJson
+                        val (mergedData, mergedN) = mergeChunkDataJson(src, localDataStr, remoteDataStr)
+                        val n = if (mergedN > 0) mergedN else (d["n"] as? Number)?.toInt() ?: 0
+                        ChunkEntity(id, src, mergedData, n, u).also { chunksMap[id] = it.toRecord() }
                     }
-                    dao.upsertChunks(list)
+                    if (list.isNotEmpty()) dao.upsertChunks(list)
                 }
                 "names" -> {
                     val list = docs.mapNotNull { d ->
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
+                        if ("names:$id" in pendingOutboxKeys) return@mapNotNull null
                         NameEntity(
                             id = id,
                             k = (d["k"] as? String).orEmpty(),
@@ -525,14 +735,16 @@ class SolcoRepository(
                             u = u
                         ).also { namesMap[id] = it.toRecord() }
                     }
-                    dao.upsertNames(list)
+                    if (list.isNotEmpty()) dao.upsertNames(list)
                 }
                 "tracks" -> {
                     val list = docs.mapNotNull { d ->
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
-                        val artistsStr = (d["artists"] as? String) ?: anyToJsonString(d["artists"])
+                        if ("tracks:$id" in pendingOutboxKeys) return@mapNotNull null
+                        val artistsStr = ((d["artists"] as? String) ?: d["artists"]?.let(::anyToJsonString))
+                            ?.takeIf { it.isNotBlank() && it != "null" } ?: "[]"
                         val hintStr = (d["hint"] as? String) ?: d["hint"]?.let(::anyToJsonString)
                         TrackEntity(
                             id = id,
@@ -549,15 +761,18 @@ class SolcoRepository(
                             u = u
                         ).also { tracksMap[id] = it.toRecord() }
                     }
-                    dao.upsertTracks(list)
+                    if (list.isNotEmpty()) dao.upsertTracks(list)
                 }
                 "albums" -> {
                     val list = docs.mapNotNull { d ->
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
-                        val artistsStr = (d["artists"] as? String) ?: anyToJsonString(d["artists"])
-                        val tracksStr = (d["tracks"] as? String) ?: anyToJsonString(d["tracks"])
+                        if ("albums:$id" in pendingOutboxKeys) return@mapNotNull null
+                        val artistsStr = ((d["artists"] as? String) ?: d["artists"]?.let(::anyToJsonString))
+                            ?.takeIf { it.isNotBlank() && it != "null" } ?: "[]"
+                        val tracksStr = ((d["tracks"] as? String) ?: d["tracks"]?.let(::anyToJsonString))
+                            ?.takeIf { it.isNotBlank() && it != "null" } ?: "[]"
                         AlbumEntity(
                             id = id,
                             name = (d["name"] as? String) ?: "…",
@@ -572,13 +787,14 @@ class SolcoRepository(
                             u = u
                         ).also { albumsMap[id] = it.toRecord() }
                     }
-                    dao.upsertAlbums(list)
+                    if (list.isNotEmpty()) dao.upsertAlbums(list)
                 }
                 "artists" -> {
                     val list = docs.mapNotNull { d ->
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
+                        if ("artists:$id" in pendingOutboxKeys) return@mapNotNull null
                         ArtistEntity(
                             id = id,
                             name = (d["name"] as? String) ?: "…",
@@ -588,13 +804,14 @@ class SolcoRepository(
                             u = u
                         ).also { artistsMap[id] = it.toRecord() }
                     }
-                    dao.upsertArtists(list)
+                    if (list.isNotEmpty()) dao.upsertArtists(list)
                 }
                 "notes" -> {
                     val list = docs.mapNotNull { d ->
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
+                        if ("notes:$id" in pendingOutboxKeys) return@mapNotNull null
                         NoteEntity(
                             id = id,
                             et = (d["et"] as? String).orEmpty(),
@@ -604,13 +821,14 @@ class SolcoRepository(
                             u = u
                         ).also { notesMap[id] = it.toRecord() }
                     }
-                    dao.upsertNotes(list)
+                    if (list.isNotEmpty()) dao.upsertNotes(list)
                 }
                 "reviews" -> {
                     val list = docs.mapNotNull { d ->
                         val id = (d["id"] as? String) ?: (d["_docId"] as? String) ?: return@mapNotNull null
-                        val u = (d["u"] as? Long) ?: 0L
+                        val u = (d["u"] as? Number)?.toLong() ?: 0L
                         if (u > maxU) maxU = u
+                        if ("reviews:$id" in pendingOutboxKeys) return@mapNotNull null
                         val tracksStr = (d["tracks"] as? String) ?: d["tracks"]?.let(::anyToJsonString)
                         ReviewEntity(
                             id = id,
@@ -626,7 +844,7 @@ class SolcoRepository(
                             u = u
                         ).also { reviewsMap[id] = it.toRecord() }
                     }
-                    dao.upsertReviews(list)
+                    if (list.isNotEmpty()) dao.upsertReviews(list)
                 }
             }
             if (maxU > sinceMs) {
@@ -637,11 +855,35 @@ class SolcoRepository(
 
     private suspend fun writeAndSync(collection: String, docId: String, firestoreFields: Map<String, Any?>) {
         val opKey = "$collection:$docId"
+        val createdAt = System.currentTimeMillis()
         val payloadJson = anyMapToJsonString(firestoreFields)
-        dao.enqueueOutbox(OutboxEntity(opKey, collection, docId, payloadJson, System.currentTimeMillis()))
-        runCatching {
+        dao.enqueueOutbox(OutboxEntity(opKey, collection, docId, payloadJson, createdAt))
+        try {
             firebase.setDocument(collection, docId, firestoreFields)
-            dao.deleteOutbox(opKey)
+            dao.deleteOutboxIfNotNewer(opKey, createdAt)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Kept in outbox for retry on next sync
+        }
+    }
+
+    private suspend fun batchWriteAndSync(
+        collection: String,
+        docs: List<Pair<String, Map<String, Any?>>>
+    ) {
+        if (docs.isEmpty()) return
+        try {
+            firebase.batchSetDocuments(collection, docs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Enqueue every doc in outbox so failed batch uploads are never silently lost!
+            val now = System.currentTimeMillis()
+            for ((docId, fields) in docs) {
+                val opKey = "$collection:$docId"
+                dao.enqueueOutbox(OutboxEntity(opKey, collection, docId, anyMapToJsonString(fields), now))
+            }
         }
     }
 
@@ -665,10 +907,14 @@ class SolcoRepository(
     }
 
     suspend fun saveLastFmConfig(user: String, key: String): LastFmProfile = withContext(Dispatchers.IO) {
+        val prevUser = _state.value.lastFmConfig.user.trim().ifBlank { _state.value.lastFmProfile?.name.orEmpty().trim() }
         val cfg = LastFmConfig(user.trim(), key.trim())
         val profile = musicApi.getLastFmProfile(cfg)
         putKv("cfg.lastfm", json.encodeToString(cfg))
         putKv("lfm.profile", json.encodeToString(profile))
+        if (prevUser.isNotBlank() && !prevUser.equals(cfg.user, ignoreCase = true)) {
+            putKv("lfm.state", json.encodeToString(LastFmState(0L)))
+        }
         profile
     }
 
@@ -680,6 +926,7 @@ class SolcoRepository(
     suspend fun saveListenBrainzConfig(user: String, token: String): app.solco.music.data.model.ListenBrainzProfile =
         withContext(Dispatchers.IO) {
             val prevUser = _state.value.listenBrainzConfig.user.trim()
+                .ifBlank { _state.value.listenBrainzProfile?.name.orEmpty().trim() }
             val cfg = app.solco.music.data.model.ListenBrainzConfig(user.trim(), token.trim())
             val profile = musicApi.getListenBrainzProfile(cfg)
             putKv("cfg.lb", json.encodeToString(cfg))
@@ -710,16 +957,18 @@ class SolcoRepository(
         putKv("goals", json.encodeToString(goals))
     }
 
-    suspend fun toggleGoalsPause() {
-        val cur = _state.value.goalsConfig
-        val now = System.currentTimeMillis()
-        val openIdx = cur.pauses.indexOfLast { it.to == null }
-        val updated = if (openIdx >= 0) {
-            cur.pauses.toMutableList().apply { this[openIdx] = this[openIdx].copy(to = now) }
-        } else {
-            cur.pauses + GoalPause(from = now, to = null)
+    suspend fun toggleGoalsPause() = withContext(Dispatchers.IO) {
+        userWriteMutex.withLock {
+            val cur = _state.value.goalsConfig
+            val now = System.currentTimeMillis()
+            val openIdx = cur.pauses.indexOfLast { it.to == null }
+            val updated = if (openIdx >= 0) {
+                cur.pauses.toMutableList().apply { this[openIdx] = this[openIdx].copy(to = now) }
+            } else {
+                cur.pauses + GoalPause(from = now, to = null)
+            }
+            saveGoalsConfig(cur.copy(pauses = updated))
         }
-        saveGoalsConfig(cur.copy(pauses = updated))
     }
 
     suspend fun saveReview(
@@ -800,21 +1049,25 @@ class SolcoRepository(
         )
     }
 
-    suspend fun toggleDiscOff(albumId: String, discNum: Int) {
-        val cur = kvMap["albums.discOff"]?.vJson?.let {
-            runCatching { json.decodeFromString<Map<String, List<Int>>>(it) }.getOrNull()
-        }?.toMutableMap() ?: mutableMapOf()
-        val list = cur[albumId]?.toMutableList() ?: mutableListOf()
-        if (discNum in list) list.remove(discNum) else list.add(discNum)
-        if (list.isEmpty()) cur.remove(albumId) else cur[albumId] = list.sorted()
-        putKv("albums.discOff", json.encodeToString(cur))
+    suspend fun toggleDiscOff(albumId: String, discNum: Int) = withContext(Dispatchers.IO) {
+        userWriteMutex.withLock {
+            val cur = kvMap["albums.discOff"]?.vJson?.let {
+                runCatching { json.decodeFromString<Map<String, List<Int>>>(it) }.getOrNull()
+            }?.toMutableMap() ?: mutableMapOf()
+            val list = cur[albumId]?.toMutableList() ?: mutableListOf()
+            if (discNum in list) list.remove(discNum) else list.add(discNum)
+            if (list.isEmpty()) cur.remove(albumId) else cur[albumId] = list.sorted()
+            putKv("albums.discOff", json.encodeToString(cur))
+        }
     }
 
-    suspend fun setTopTier(kind: String, entityId: String, tier: Int?) {
-        val cur = _state.value.topMap.mapValues { it.value.toMutableMap() }.toMutableMap()
-        val map = cur.getOrPut(kind) { mutableMapOf() }
-        if (tier == null) map.remove(entityId) else map[entityId] = tier
-        putKv("top", json.encodeToString(cur))
+    suspend fun setTopTier(kind: String, entityId: String, tier: Int?) = withContext(Dispatchers.IO) {
+        userWriteMutex.withLock {
+            val cur = _state.value.topMap.mapValues { it.value.toMutableMap() }.toMutableMap()
+            val map = cur.getOrPut(kind) { mutableMapOf() }
+            if (tier == null) map.remove(entityId) else map[entityId] = tier
+            putKv("top", json.encodeToString(cur))
+        }
     }
 
     suspend fun saveTournament(tournament: UwuTournament) {
@@ -825,12 +1078,14 @@ class SolcoRepository(
         putKv("uwu:$id", "null")
     }
 
-    suspend fun toggleSavedRelease(item: ReleaseItem) {
-        val cur = _state.value.savedReleases
-        val exists = cur.any { it.id == item.id }
-        val updated = if (exists) cur.filterNot { it.id == item.id }
-        else listOf(item.copy(savedAt = System.currentTimeMillis())) + cur
-        putKv("releases.saved", json.encodeToString(updated))
+    suspend fun toggleSavedRelease(item: ReleaseItem) = withContext(Dispatchers.IO) {
+        userWriteMutex.withLock {
+            val cur = _state.value.savedReleases
+            val exists = cur.any { it.id == item.id }
+            val updated = if (exists) cur.filterNot { it.id == item.id }
+            else listOf(item.copy(savedAt = System.currentTimeMillis())) + cur
+            putKv("releases.saved", json.encodeToString(updated))
+        }
     }
 
     suspend fun ignoreUnresolvedName(nameId: String) = withContext(Dispatchers.IO) {
@@ -903,6 +1158,8 @@ class SolcoRepository(
         val now = System.currentTimeMillis()
         val dur = durationMs.coerceIn(30_000L, 60L * 60_000L)
         val model = _state.value.model
+        val prevAlbumId = tracksMap[trackId]?.album?.takeIf { it.isNotBlank() }
+        val syncOps = mutableListOf<Triple<String, String, Map<String, Any?>>>()
 
         // Ensure synthetic artists exist in Room/Firestore if brand new
         for ((aid, aname) in resolvedArtists) {
@@ -910,17 +1167,17 @@ class SolcoRepository(
                 val ae = ArtistEntity(aid, aname, null, "ok", 0, now)
                 artistsMap[aid] = ae.toRecord()
                 dao.upsertArtists(listOf(ae))
-                writeAndSync("artists", aid, mapOf("id" to aid, "name" to aname, "img" to null, "st" to "ok", "tries" to 0))
+                syncOps.add(Triple("artists", aid, mapOf("id" to aid, "name" to aname, "img" to null, "st" to "ok", "tries" to 0)))
             }
         }
 
-        // Optional album: reuse existing canonical album with same title + primary artist, or create a local album `loc_al:`
+        // Optional album: reuse existing real canonical album (excluding temporary `hint:` albums) with same title + primary artist, or create `loc_al:`
         var targetAlbumId: String? = null
         if (cleanAlbum.isNotBlank()) {
             val normAl = TextNormalizer.cleanAlbumTitle(cleanAlbum)
             val primaryArtId = resolvedArtists.first().first
             val existingAlbum = model.albums.values
-                .filter { it.aliasOf == null }
+                .filter { it.aliasOf == null && !it.id.startsWith("hint:") }
                 .firstOrNull { al ->
                     TextNormalizer.cleanAlbumTitle(al.name) == normAl &&
                         al.artists.any { it.first == primaryArtId }
@@ -941,12 +1198,14 @@ class SolcoRepository(
                         )
                         albumsMap[curRec.id] = ae.toRecord()
                         dao.upsertAlbums(listOf(ae))
-                        writeAndSync(
-                            "albums", curRec.id,
-                            mapOf(
-                                "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
-                                "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson,
-                                "tracks" to ae.tracksJson, "st" to ae.st, "tries" to ae.tries
+                        syncOps.add(
+                            Triple(
+                                "albums", curRec.id,
+                                mapOf(
+                                    "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                                    "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson,
+                                    "tracks" to ae.tracksJson, "st" to ae.st, "tries" to ae.tries
+                                )
                             )
                         )
                     }
@@ -964,19 +1223,55 @@ class SolcoRepository(
                 val alArtJson = encodePairs(listOf(resolvedArtists.first()))
                 val artistImg = model.artists[primaryArtId]?.img
                 val ae = AlbumEntity(
-                    alId, cleanAlbum, if (merged.size >= 4) "album" else "single", merged.size,
+                    alId, cleanAlbum, if (merged.size >= ModelEngine.ALBUM_MIN_TRACKS) "album" else "single", merged.size,
                     curRec?.date.orEmpty(), curRec?.img ?: artistImg, alArtJson, tj, "ok", 0, now
                 )
                 albumsMap[alId] = ae.toRecord()
                 dao.upsertAlbums(listOf(ae))
-                writeAndSync(
-                    "albums", alId,
-                    mapOf(
-                        "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
-                        "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson,
-                        "tracks" to ae.tracksJson, "st" to "ok", "tries" to 0
+                syncOps.add(
+                    Triple(
+                        "albums", alId,
+                        mapOf(
+                            "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                            "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson,
+                            "tracks" to ae.tracksJson, "st" to "ok", "tries" to 0
+                        )
                     )
                 )
+            }
+        }
+
+        // If track moved away from a previous album (or album was cleared), remove trackId from old album's tracksJson
+        if (prevAlbumId != null && prevAlbumId != targetAlbumId) {
+            val oldAl = albumsMap[prevAlbumId]
+            if (oldAl != null) {
+                val oldTracks = runCatching {
+                    json.parseToJsonElement(oldAl.tracksJson).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
+                }.getOrDefault(emptyList())
+                if (trackId in oldTracks) {
+                    val remaining = oldTracks.filterNot { it == trackId }
+                    val tj = buildJsonArray { remaining.forEach { add(JsonPrimitive(it)) } }.toString()
+                    val newTotal = if (oldAl.id.startsWith("loc_al:")) remaining.size else oldAl.total
+                    val newType = if (oldAl.id.startsWith("loc_al:")) {
+                        if (remaining.size >= ModelEngine.ALBUM_MIN_TRACKS) "album" else "single"
+                    } else oldAl.type
+                    val ae = AlbumEntity(
+                        oldAl.id, oldAl.name, newType, newTotal, oldAl.date, oldAl.img,
+                        oldAl.artistsJson, tj, oldAl.st, oldAl.tries, now
+                    )
+                    albumsMap[oldAl.id] = ae.toRecord()
+                    dao.upsertAlbums(listOf(ae))
+                    syncOps.add(
+                        Triple(
+                            "albums", oldAl.id,
+                            mapOf(
+                                "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                                "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson,
+                                "tracks" to ae.tracksJson, "st" to ae.st, "tries" to ae.tries
+                            )
+                        )
+                    )
+                }
             }
         }
 
@@ -987,14 +1282,21 @@ class SolcoRepository(
         )
         tracksMap[trackId] = te.toRecord()
         dao.upsertTracks(listOf(te))
-        writeAndSync(
-            "tracks", trackId,
-            mapOf(
-                "id" to trackId, "name" to cleanTitle, "album" to targetAlbumId, "dur" to dur,
-                "isrc" to null, "artists" to artistsJson, "hint" to null, "st" to "ok",
-                "disc" to 1, "num" to 0, "tries" to 0
+        syncOps.add(
+            Triple(
+                "tracks", trackId,
+                mapOf(
+                    "id" to trackId, "name" to cleanTitle, "album" to targetAlbumId, "dur" to dur,
+                    "isrc" to null, "artists" to artistsJson, "hint" to null, "st" to "ok",
+                    "disc" to 1, "num" to 0, "tries" to 0
+                )
             )
         )
+
+        rebuildModel()
+        for ((col, docId, fields) in syncOps) {
+            writeAndSync(col, docId, fields)
+        }
     }
 
     /**
@@ -1008,31 +1310,34 @@ class SolcoRepository(
         albumName: String = "",
         durationMs: Long = 180_000L
     ): Boolean = withContext(Dispatchers.IO) {
-        val cleanTitle = title.trim()
-        val resolvedArtists = resolveCustomArtistsToCanonical(artistsInput)
-        if (cleanTitle.isBlank() || resolvedArtists.isEmpty()) return@withContext false
+        userWriteMutex.withLock {
+            val cleanTitle = title.trim()
+            val resolvedArtists = resolveCustomArtistsToCanonical(artistsInput)
+            if (cleanTitle.isBlank() || resolvedArtists.isEmpty()) return@withLock false
 
-        val trackKey = "${resolvedArtists.joinToString(",") { it.first }}|${TextNormalizer.norm(cleanTitle)}"
-        val trackId = "loc_tr:${TextNormalizer.nameIdHash(trackKey)}"
-        upsertCustomLocalTrackAndOptionalAlbum(trackId, cleanTitle, resolvedArtists, albumName.trim(), durationMs)
+            val trackKey = "${resolvedArtists.joinToString(",") { it.first }}|${TextNormalizer.norm(cleanTitle)}"
+            val trackId = "loc_tr:${TextNormalizer.nameIdHash(trackKey)}"
 
-        val nr = namesMap[nameId]
-        if (nr != null) {
-            val updated = nr.copy(tid = trackId, st = "ok", u = System.currentTimeMillis())
-            namesMap[nameId] = updated
-            dao.upsertNames(listOf(NameEntity(updated.id, updated.k, updated.artist, updated.track, updated.album, updated.tid, updated.st, updated.tries, updated.nt, updated.u)))
-            writeAndSync(
-                "names",
-                updated.id,
-                mapOf(
-                    "id" to updated.id, "k" to updated.k, "artist" to updated.artist,
-                    "track" to updated.track, "album" to updated.album, "tid" to updated.tid,
-                    "st" to "ok", "tries" to updated.tries, "nt" to updated.nt
+            val nr = namesMap[nameId]
+            val updatedNr = nr?.copy(tid = trackId, st = "ok", u = System.currentTimeMillis())
+            if (updatedNr != null) {
+                namesMap[nameId] = updatedNr
+                dao.upsertNames(listOf(NameEntity(updatedNr.id, updatedNr.k, updatedNr.artist, updatedNr.track, updatedNr.album, updatedNr.tid, updatedNr.st, updatedNr.tries, updatedNr.nt, updatedNr.u)))
+            }
+            upsertCustomLocalTrackAndOptionalAlbum(trackId, cleanTitle, resolvedArtists, albumName.trim(), durationMs)
+            if (updatedNr != null) {
+                writeAndSync(
+                    "names",
+                    updatedNr.id,
+                    mapOf(
+                        "id" to updatedNr.id, "k" to updatedNr.k, "artist" to updatedNr.artist,
+                        "track" to updatedNr.track, "album" to updatedNr.album, "tid" to updatedNr.tid,
+                        "st" to "ok", "tries" to updatedNr.tries, "nt" to updatedNr.nt
+                    )
                 )
-            )
+            }
+            true
         }
-        rebuildModel()
-        true
     }
 
     /**
@@ -1045,13 +1350,14 @@ class SolcoRepository(
         albumName: String = "",
         durationMs: Long = 180_000L
     ): Boolean = withContext(Dispatchers.IO) {
-        if (!trackId.startsWith("loc_tr:")) return@withContext false
-        val cleanTitle = title.trim()
-        val resolvedArtists = resolveCustomArtistsToCanonical(artistsInput)
-        if (cleanTitle.isBlank() || resolvedArtists.isEmpty()) return@withContext false
-        upsertCustomLocalTrackAndOptionalAlbum(trackId, cleanTitle, resolvedArtists, albumName.trim(), durationMs)
-        rebuildModel()
-        true
+        userWriteMutex.withLock {
+            if (!trackId.startsWith("loc_tr:")) return@withLock false
+            val cleanTitle = title.trim()
+            val resolvedArtists = resolveCustomArtistsToCanonical(artistsInput)
+            if (cleanTitle.isBlank() || resolvedArtists.isEmpty()) return@withLock false
+            upsertCustomLocalTrackAndOptionalAlbum(trackId, cleanTitle, resolvedArtists, albumName.trim(), durationMs)
+            true
+        }
     }
 
     // ==================== MANUAL PLAY LOGGING (e.g. YouTube album reactions!) ====================
@@ -1079,6 +1385,7 @@ class SolcoRepository(
             val ym = Instant.ofEpochSecond(r.first).atZone(ZoneId.of("UTC")).format(fmt)
             byMonth.getOrPut(ym) { mutableListOf() }.add(r)
         }
+        val toSync = mutableListOf<Pair<String, Map<String, Any?>>>()
         for ((ym, newEntries) in byMonth) {
             val chunkId = "man:$ym"
             val existingArr = chunksMap[chunkId]?.dataJson?.let {
@@ -1086,7 +1393,7 @@ class SolcoRepository(
             } ?: JsonArray(emptyList())
             val merged = mutableListOf<Triple<Long, Long, String>>()
             for (el in existingArr) {
-                val arr = el.jsonArray
+                val arr = el as? JsonArray ?: continue
                 val ts = arr.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                 val ms = arr.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
                 val tid = arr.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
@@ -1102,111 +1409,110 @@ class SolcoRepository(
             val ce = ChunkEntity(chunkId, "man", dataStr, merged.size, nowMs)
             chunksMap[chunkId] = ce.toRecord()
             dao.upsertChunks(listOf(ce))
-            writeAndSync("chunks", chunkId, mapOf("id" to chunkId, "src" to "man", "data" to dataStr, "n" to merged.size))
+            toSync.add(chunkId to mapOf("id" to chunkId, "src" to "man", "data" to dataStr, "n" to merged.size))
         }
         rebuildModel()
+        for ((chunkId, fields) in toSync) {
+            writeAndSync("chunks", chunkId, fields)
+        }
     }
 
     /**
      * Adds `count` manual plays for a single track (using its real duration so hours/minutes count accurately).
      */
     suspend fun addManualTrackPlays(trackOrSongId: String, count: Int = 1): Int = withContext(Dispatchers.IO) {
-        val safeCount = count.coerceIn(1, 50)
-        val (tid, durMs) = resolveTrackIdAndDurForManual(trackOrSongId)
-        val nowSec = System.currentTimeMillis() / 1000L
-        val stepSec = (durMs / 1000L).coerceIn(30L, 600L)
-        val rows = (0 until safeCount).map { i ->
-            val ts = nowSec - (safeCount - 1 - i) * stepSec
-            Triple(ts, durMs, tid)
+        userWriteMutex.withLock {
+            val safeCount = count.coerceIn(1, 50)
+            val (tid, durMs) = resolveTrackIdAndDurForManual(trackOrSongId)
+            val nowSec = System.currentTimeMillis() / 1000L
+            val stepSec = (durMs / 1000L).coerceIn(30L, 600L)
+            val rows = (0 until safeCount).map { i ->
+                val ts = nowSec - (safeCount - 1 - i) * stepSec
+                Triple(ts, durMs, tid)
+            }
+            appendManualChunkRows(rows)
+            safeCount
         }
-        appendManualChunkRows(rows)
-        safeCount
     }
 
     /**
      * Adds 1 manual play for every track in an album (e.g. after watching a full YouTube album reaction!).
      */
     suspend fun addManualAlbumPlays(trackIds: List<String>): Int = withContext(Dispatchers.IO) {
-        if (trackIds.isEmpty()) return@withContext 0
-        val resolved = trackIds.map { resolveTrackIdAndDurForManual(it) }
-        val totalDurSec = resolved.sumOf { (it.second / 1000L).coerceAtLeast(30L) }
-        var cursorSec = (System.currentTimeMillis() / 1000L) - totalDurSec
-        val rows = resolved.map { (tid, durMs) ->
-            val r = Triple(cursorSec, durMs, tid)
-            cursorSec += (durMs / 1000L).coerceAtLeast(30L)
-            r
+        userWriteMutex.withLock {
+            if (trackIds.isEmpty()) return@withLock 0
+            val resolved = trackIds.map { resolveTrackIdAndDurForManual(it) }
+            val totalDurSec = resolved.sumOf { (it.second / 1000L).coerceAtLeast(30L) }
+            var cursorSec = (System.currentTimeMillis() / 1000L) - totalDurSec
+            val rows = resolved.map { (tid, durMs) ->
+                val r = Triple(cursorSec, durMs, tid)
+                cursorSec += (durMs / 1000L).coerceAtLeast(30L)
+                r
+            }
+            appendManualChunkRows(rows)
+            rows.size
         }
-        appendManualChunkRows(rows)
-        rows.size
     }
 
     /**
      * Removes the most recent manual play for any version of `songId` (undo if accidentally tapped).
      */
     suspend fun removeLastManualTrackPlay(songId: String): Boolean = withContext(Dispatchers.IO) {
-        val model = _state.value.model
-        val canonSid = model.songOf[songId] ?: songId
-        val targetTids = (model.songs[canonSid]?.versions.orEmpty() + listOf(songId, canonSid)).toSet()
+        userWriteMutex.withLock {
+            val model = _state.value.model
+            val canonSid = model.songOf[songId] ?: songId
+            val targetTids = (model.songs[canonSid]?.versions.orEmpty() + listOf(songId, canonSid)).toSet()
 
-        var bestChunkId: String? = null
-        var bestIdx = -1
-        var bestTs = Long.MIN_VALUE
+            var bestChunkId: String? = null
+            var bestIdx = -1
+            var bestTs = Long.MIN_VALUE
 
-        for ((cid, chunk) in chunksMap) {
-            if (chunk.src != "man" && !cid.startsWith("man:")) continue
-            val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: continue
-            arr.forEachIndexed { idx, el ->
-                val row = el.jsonArray
-                val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: return@forEachIndexed
-                val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
-                if (tid in targetTids && ts >= bestTs) {
-                    bestTs = ts
-                    bestChunkId = cid
-                    bestIdx = idx
+            for ((cid, chunk) in chunksMap) {
+                if (chunk.src != "man" && !cid.startsWith("man:")) continue
+                val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: continue
+                arr.forEachIndexed { idx, el ->
+                    val row = el as? JsonArray ?: return@forEachIndexed
+                    val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: return@forEachIndexed
+                    val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
+                    if (tid in targetTids && ts >= bestTs) {
+                        bestTs = ts
+                        bestChunkId = cid
+                        bestIdx = idx
+                    }
                 }
             }
-        }
 
-        val cid = bestChunkId ?: return@withContext false
-        val chunk = chunksMap[cid] ?: return@withContext false
-        val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: return@withContext false
-        val kept = mutableListOf<Triple<Long, Long, String>>()
-        arr.forEachIndexed { idx, el ->
-            if (idx == bestIdx) return@forEachIndexed
-            val row = el.jsonArray
-            val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: return@forEachIndexed
-            val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
-            val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
-            kept.add(Triple(ts, ms, tid))
-        }
-        val dataStr = buildJsonArray {
-            for ((ts, ms, tid) in kept) {
-                add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(ms)); add(JsonPrimitive(tid)) })
+            val cid = bestChunkId ?: return@withLock false
+            val chunk = chunksMap[cid] ?: return@withLock false
+            val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: return@withLock false
+            val kept = mutableListOf<Triple<Long, Long, String>>()
+            arr.forEachIndexed { idx, el ->
+                if (idx == bestIdx) return@forEachIndexed
+                val row = el as? JsonArray ?: return@forEachIndexed
+                val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: return@forEachIndexed
+                val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
+                val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: return@forEachIndexed
+                kept.add(Triple(ts, ms, tid))
             }
-        }.toString()
-        val nowMs = System.currentTimeMillis()
-        val ce = ChunkEntity(cid, "man", dataStr, kept.size, nowMs)
-        chunksMap[cid] = ce.toRecord()
-        dao.upsertChunks(listOf(ce))
-        writeAndSync("chunks", cid, mapOf("id" to cid, "src" to "man", "data" to dataStr, "n" to kept.size))
-        rebuildModel()
-        true
+            val dataStr = buildJsonArray {
+                for ((ts, ms, tid) in kept) {
+                    add(buildJsonArray { add(JsonPrimitive(ts)); add(JsonPrimitive(ms)); add(JsonPrimitive(tid)) })
+                }
+            }.toString()
+            val nowMs = System.currentTimeMillis()
+            val ce = ChunkEntity(cid, "man", dataStr, kept.size, nowMs)
+            chunksMap[cid] = ce.toRecord()
+            dao.upsertChunks(listOf(ce))
+            rebuildModel()
+            writeAndSync("chunks", cid, mapOf("id" to cid, "src" to "man", "data" to dataStr, "n" to kept.size))
+            true
+        }
     }
 
     fun manualPlayCountForSong(songId: String): Int {
         val model = _state.value.model
         val canonSid = model.songOf[songId] ?: songId
-        val targetTids = (model.songs[canonSid]?.versions.orEmpty() + listOf(songId, canonSid)).toSet()
-        var cnt = 0
-        for ((cid, chunk) in chunksMap) {
-            if (chunk.src != "man" && !cid.startsWith("man:")) continue
-            val arr = runCatching { json.parseToJsonElement(chunk.dataJson).jsonArray }.getOrNull() ?: continue
-            for (el in arr) {
-                val tid = el.jsonArray.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
-                if (tid in targetTids) cnt++
-            }
-        }
-        return cnt
+        return model.manualPlayCounts[canonSid] ?: 0
     }
 
     // ==================== LAST.FM SCROBBLE SYNC ====================
@@ -1249,14 +1555,12 @@ class SolcoRepository(
 
         if (newNames.isNotEmpty()) {
             dao.upsertNames(newNames)
-            runCatching {
-                firebase.batchSetDocuments("names", newNames.map { ne ->
-                    ne.id to mapOf(
-                        "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
-                        "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
-                    )
-                })
-            }
+            batchWriteAndSync("names", newNames.map { ne ->
+                ne.id to mapOf(
+                    "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
+                    "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
+                )
+            })
         }
 
         for ((ym, entries) in monthBuckets) {
@@ -1267,7 +1571,7 @@ class SolcoRepository(
             val seen = HashSet<String>()
             val merged = mutableListOf<Pair<Long, String>>()
             for (el in existingArr) {
-                val pair = el.jsonArray
+                val pair = el as? JsonArray ?: continue
                 val ts = pair.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                 val nid = pair.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
                 if (seen.add("$ts:$nid")) merged.add(ts to nid)
@@ -1341,14 +1645,12 @@ class SolcoRepository(
 
         if (newNames.isNotEmpty()) {
             dao.upsertNames(newNames)
-            runCatching {
-                firebase.batchSetDocuments("names", newNames.map { ne ->
-                    ne.id to mapOf(
-                        "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
-                        "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
-                    )
-                })
-            }
+            batchWriteAndSync("names", newNames.map { ne ->
+                ne.id to mapOf(
+                    "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
+                    "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
+                )
+            })
         }
 
         for ((ym, entries) in monthBuckets) {
@@ -1359,7 +1661,7 @@ class SolcoRepository(
             val seen = HashSet<String>()
             val merged = mutableListOf<Pair<Long, String>>()
             for (el in existingArr) {
-                val pair = el.jsonArray
+                val pair = el as? JsonArray ?: continue
                 val ts = pair.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                 val nid = pair.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
                 if (seen.add("$ts:$nid")) merged.add(ts to nid)
@@ -1386,7 +1688,10 @@ class SolcoRepository(
             }
         }
 
-        if (lastTs > stateRec.last) {
+        // Only advance lb.state cursor if we didn't hit the page cap with an unfetched history gap!
+        val oldestFetchedTs = listens.firstOrNull()?.uts ?: 0L
+        val hitPageCapWithGap = stateRec.last > 0L && listens.size >= maxPages * 100 && oldestFetchedTs > minTs
+        if (lastTs > stateRec.last && !hitPageCapWithGap) {
             putKv("lb.state", json.encodeToString(app.solco.music.data.model.ListenBrainzState(lastTs)))
         }
         putKv(
@@ -1410,16 +1715,23 @@ class SolcoRepository(
     /**
      * Fast, dedicated resolver for brand-new unresolved listens (ListenBrainz / Melo / Spotishit / Last.fm).
      * Runs on its own mutex so new listens are NEVER blocked by background stub/album hydration!
+     * Uses exponential backoff (`tries`/`nt`) on misses unless [force] is true (manual "Auto-collega").
      */
-    suspend fun resolveUnresolvedTracksOnly(maxItems: Int = 80) = withContext(Dispatchers.IO) {
-        if (unresolvedMatcherMutex.isLocked) return@withContext
-        unresolvedMatcherMutex.withLock {
+    suspend fun resolveUnresolvedTracksOnly(maxItems: Int = 80, force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!unresolvedMatcherMutex.tryLock()) return@withContext
+        try {
+            val nowMs = System.currentTimeMillis()
             val unresolvedList = _state.value.model.unresolved.values
+                .filter { entry ->
+                    if (force) return@filter true
+                    val nr = namesMap[entry.nameId]
+                    nr == null || nr.nt <= nowMs
+                }
                 .sortedByDescending { it.count }
                 .take(maxItems)
-            if (unresolvedList.isEmpty()) return@withLock
+            if (unresolvedList.isEmpty()) return@withContext
 
-            _state.update { it.copy(matching = true, matchProgress = "Brani 0/${unresolvedList.size}") }
+            enterMatcher("Brani 0/${unresolvedList.size}")
             val spCfg = _state.value.spotifyConfig
             val hasSpotify = spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()
 
@@ -1453,13 +1765,25 @@ class SolcoRepository(
                     // 2. Spotify search (exact + cleaned title fallback)
                     var best: MatchedTrackResult? = null
                     if (hasSpotify) {
-                        val spCands = musicApi.searchSpotifyTracks(spCfg, entry.artist, entry.track, entry.album)
+                        val spCands = try {
+                            musicApi.searchSpotifyTracks(spCfg, entry.artist, entry.track, entry.album)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
                         best = spCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) }
                     }
 
                     // 3. Deezer fallback (finds tracks Spotify misses or when Spotify creds are missing!)
                     if (best == null) {
-                        val dzCands = musicApi.searchDeezerTracks(entry.artist, entry.track, entry.album)
+                        val dzCands = try {
+                            musicApi.searchDeezerTracks(entry.artist, entry.track, entry.album)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
                         best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) }
                     }
 
@@ -1468,21 +1792,40 @@ class SolcoRepository(
                         markNameMatched(entry.nameId, best.trackId)
                         localIndex["$aNorm|$tClean"] = best.trackId
                         matchedCount++
+                    } else {
+                        // Exponential backoff (15m, 30m, 1h, 2h, ..., capped at 24h) so unmatchable tracks don't storm the API every 15s
+                        val nr = namesMap[entry.nameId]
+                        if (nr != null) {
+                            val nextTries = (nr.tries + 1).coerceAtMost(20)
+                            val shift = (nextTries - 1).coerceIn(0, 7)
+                            val backoffMs = (15L * 60_000L * (1L shl shift)).coerceAtMost(24L * 3600_000L)
+                            val retryAt = System.currentTimeMillis() + backoffMs
+                            val updated = nr.copy(tries = nextTries, nt = retryAt)
+                            namesMap[entry.nameId] = updated
+                            dao.upsertNames(
+                                listOf(
+                                    NameEntity(
+                                        updated.id, updated.k, updated.artist, updated.track, updated.album,
+                                        updated.tid, updated.st, updated.tries, updated.nt, updated.u
+                                    )
+                                )
+                            )
+                        }
                     }
                 }
                 if (matchedCount > 0) rebuildModel()
             } finally {
-                if (!stubResolverMutex.isLocked) {
-                    _state.update { it.copy(matching = false, matchProgress = "") }
-                }
+                exitMatcher()
             }
+        } finally {
+            unresolvedMatcherMutex.unlock()
         }
     }
 
-    suspend fun runSmartMatcher(maxItems: Int = 80) = withContext(Dispatchers.IO) {
-        resolveUnresolvedTracksOnly(maxItems)
+    suspend fun runSmartMatcher(maxItems: Int = 80, force: Boolean = false) = withContext(Dispatchers.IO) {
+        resolveUnresolvedTracksOnly(maxItems, force = force)
         // ALWAYS run stub & album resolution even when unresolvedList is empty!
-        resolveStubTracksAndArtists()
+        resolveStubTracksAndArtists(force = force)
     }
 
     /**
@@ -1490,14 +1833,16 @@ class SolcoRepository(
      * newly imported Spotify Extended History plays appear immediately in Album rankings (7d/30d/all)
      * with real cover art and full tracklists — even when Spotify Web API returns 403 or has no keys!
      */
-    suspend fun resolveStubTracksAndArtists() = withContext(Dispatchers.IO) {
-        if (stubResolverMutex.isLocked) return@withContext
-        stubResolverMutex.withLock {
-            resolveStubTracksAndArtistsLocked()
+    suspend fun resolveStubTracksAndArtists(force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!stubResolverMutex.tryLock()) return@withContext
+        try {
+            resolveStubTracksAndArtistsLocked(force = force)
+        } finally {
+            stubResolverMutex.unlock()
         }
     }
 
-    private suspend fun resolveStubTracksAndArtistsLocked() {
+    private suspend fun resolveStubTracksAndArtistsLocked(force: Boolean = false) {
         val model = _state.value.model
         val lastPlayedByTid = HashMap<String, Long>()
         for (p in model.plays) {
@@ -1505,14 +1850,20 @@ class SolcoRepository(
             if (p.ts > prev) lastPlayedByTid[p.trackId] = p.ts
         }
 
-        // Prioritize most recently played stubs first (so last 7 days' plays ALWAYS resolve FIRST!)
+        val albumsToHydrate = LinkedHashSet<String>()
+
+        // Prioritize most recently played genuine stubs first (so last 7 days' plays ALWAYS resolve FIRST!)
+        // Valid st=="ok" tracks whose album is merely not yet fetched go straight to albumsToHydrate!
         val stubCandidates = model.tracks.values
             .filter {
                 if (it.id.startsWith("loc_tr:")) return@filter false
                 val rawRec = tracksMap[it.id]
-                val missingRealAlbum = rawRec?.album.isNullOrBlank() ||
-                    rawRec?.album?.startsWith("hint:") == true ||
-                    !albumsMap.containsKey(rawRec?.album)
+                val rawAlbumId = rawRec?.album?.takeIf { a -> a.isNotBlank() }
+                if (it.st == "ok" && rawAlbumId != null && !rawAlbumId.startsWith("hint:") && albumsMap[rawAlbumId]?.st != "ok") {
+                    albumsToHydrate.add(rawAlbumId)
+                }
+                if (!force && (rawRec?.tries ?: 0) >= 3) return@filter false
+                val missingRealAlbum = rawAlbumId == null || rawAlbumId.startsWith("hint:")
                 it.st == "stub" || missingRealAlbum ||
                     it.name == "?" || it.name == "…" || it.name == "Brano sconosciuto" ||
                     it.artists.isEmpty() || it.artists.any { a -> a.second == "?" || a.second == "…" }
@@ -1520,11 +1871,10 @@ class SolcoRepository(
             .sortedByDescending { lastPlayedByTid[it.id] ?: 0L }
 
         val cutoff30d = System.currentTimeMillis() / 1000L - 30L * 86400L
-        val recentUnloadedAlbums = LinkedHashSet<String>()
         for (p in model.plays.asReversed()) {
             if (p.ts < cutoff30d) break
             val alId = tracksMap[p.trackId]?.album?.takeIf { it.isNotBlank() && !it.startsWith("hint:") } ?: continue
-            if (albumsMap[alId]?.st != "ok") recentUnloadedAlbums.add(alId)
+            if (albumsMap[alId]?.st != "ok") albumsToHydrate.add(alId)
         }
 
         // Also find recently played Deezer tracks with only 1 stored artist so we can enrich them with full contributors[] feats!
@@ -1538,13 +1888,12 @@ class SolcoRepository(
             .sortedByDescending { lastPlayedByTid[it.id] ?: 0L }
             .take(40)
 
-        if (stubCandidates.isEmpty() && recentUnloadedAlbums.isEmpty() && singleArtistDzCandidates.isEmpty()) return
+        if (stubCandidates.isEmpty() && albumsToHydrate.isEmpty() && singleArtistDzCandidates.isEmpty()) return
 
-        _state.update { it.copy(matching = true, matchProgress = "Collego album…") }
+        enterMatcher("Collego album…")
         val spCfg = _state.value.spotifyConfig
         val hasSpotify = spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()
         var resolvedAny = false
-        val albumsToHydrate = LinkedHashSet<String>(recentUnloadedAlbums)
         val resolvedIds = HashSet<String>()
 
         try {
@@ -1616,9 +1965,20 @@ class SolcoRepository(
 
             topGroups.forEachIndexed { idx, grp ->
                 _state.update { it.copy(matchProgress = "Album ${idx + 1}/${topGroups.size}") }
-                val dzAlId = runCatching { musicApi.searchDeezerAlbumId(grp.artistName, grp.albumHint) }.getOrNull()
-                    ?: return@forEachIndexed
-                val full = runCatching { musicApi.getDeezerAlbum(dzAlId) }.getOrNull() ?: return@forEachIndexed
+                val dzAlId = try {
+                    musicApi.searchDeezerAlbumId(grp.artistName, grp.albumHint)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                } ?: return@forEachIndexed
+                val full = try {
+                    musicApi.getDeezerAlbum(dzAlId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                } ?: return@forEachIndexed
                 persistFullAlbum(full)
                 val fullByCleanTitle = HashMap<String, MatchedTrackResult>()
                 for (ft in full.tracks) {
@@ -1632,10 +1992,12 @@ class SolcoRepository(
                             val ct = TextNormalizer.cleanTrackTitle(ft.title)
                             ct.length >= 4 && stClean.length >= 4 && (ct.startsWith(stClean) || stClean.startsWith(ct))
                         }
+                    // Preserve any extra featuring artists already known on the stub!
+                    val baseArtists = matchedTrack?.trackArtists ?: full.artists
+                    val mergedArtists = (baseArtists + stub.artists).distinctBy { TextNormalizer.norm(it.second) }
                     val mapped = if (matchedTrack != null) {
-                        matchedTrack.copy(trackId = stub.id)
+                        matchedTrack.copy(trackId = stub.id, trackArtists = mergedArtists)
                     } else {
-                        // Track belongs to this album even if title differs slightly (e.g. bonus/punctuation)
                         MatchedTrackResult(
                             trackId = stub.id,
                             title = stub.name,
@@ -1646,7 +2008,7 @@ class SolcoRepository(
                             albumDate = full.date,
                             albumImg = full.img,
                             albumArtists = full.artists,
-                            trackArtists = full.artists.ifEmpty { stub.artists },
+                            trackArtists = mergedArtists.ifEmpty { stub.artists },
                             durMs = stub.dur,
                             isrc = stub.isrc,
                             disc = stub.disc,
@@ -1665,7 +2027,13 @@ class SolcoRepository(
             val remainingStubs = stubCandidates.filter { it.id !in resolvedIds }
             val spIds = remainingStubs.filter { TextNormalizer.isSpotifyId(it.id) }.map { it.id }.take(150)
             if (hasSpotify && spIds.isNotEmpty()) {
-                val fetched = runCatching { musicApi.getSpotifyTracksBatch(spCfg, spIds) }.getOrDefault(emptyList())
+                val fetched = try {
+                    musicApi.getSpotifyTracksBatch(spCfg, spIds)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
                 for (m in fetched) {
                     persistMatchedTrackLightweight(m)
                     m.albumId?.let { albumsToHydrate.add(it) }
@@ -1679,28 +2047,71 @@ class SolcoRepository(
             val stillRemaining = remainingStubs.filter { it.id !in resolvedIds }.take(120)
             stillRemaining.forEachIndexed { idx, stub ->
                 _state.update { it.copy(matchProgress = "Brani ${idx + 1}/${stillRemaining.size}") }
+                var matchedHere = false
                 if (stub.id.startsWith("dz:")) {
-                    val m = runCatching { musicApi.getDeezerTrack(stub.id) }.getOrNull() ?: return@forEachIndexed
-                    persistMatchedTrackLightweight(m)
-                    m.albumId?.let { albumsToHydrate.add(it) }
-                    resolvedIds.add(stub.id)
-                    resolvedAny = true
+                    val m = try {
+                        musicApi.getDeezerTrack(stub.id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (m != null) {
+                        persistMatchedTrackLightweight(m)
+                        m.albumId?.let { albumsToHydrate.add(it) }
+                        resolvedIds.add(stub.id)
+                        resolvedAny = true
+                        matchedHere = true
+                    }
                 } else {
                     val artistName = stub.artists.firstOrNull()?.second?.takeIf { it.isNotBlank() && it != "?" && it != "…" }
-                        ?: return@forEachIndexed
                     val trackName = stub.name.takeIf { it.isNotBlank() && it != "?" && it != "…" && it != "Brano sconosciuto" }
-                        ?: return@forEachIndexed
-                    val albumHint = stub.albumHint.orEmpty()
-                    val aNorm = TextNormalizer.norm(artistName)
-                    val tClean = TextNormalizer.cleanTrackTitle(trackName)
-                    val dzCands = runCatching { musicApi.searchDeezerTracks(artistName, trackName, albumHint) }
-                        .getOrDefault(emptyList())
-                    val best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) } ?: return@forEachIndexed
-                    val mapped = best.copy(trackId = stub.id)
-                    persistMatchedTrackLightweight(mapped)
-                    best.albumId?.let { albumsToHydrate.add(it) }
-                    resolvedIds.add(stub.id)
-                    resolvedAny = true
+                    if (artistName != null && trackName != null) {
+                        val albumHint = stub.albumHint.orEmpty()
+                        val aNorm = TextNormalizer.norm(artistName)
+                        val tClean = TextNormalizer.cleanTrackTitle(trackName)
+                        val dzCands = try {
+                            musicApi.searchDeezerTracks(artistName, trackName, albumHint)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                        val best = dzCands.firstOrNull { musicApi.isStrongMatch(it, aNorm, tClean) }
+                        if (best != null) {
+                            // Fetch full Deezer track details so contributors[] featuring artists are included!
+                            val enriched = if (best.trackId.startsWith("dz:") && best.trackArtists.size <= 1) {
+                                try {
+                                    musicApi.getDeezerTrack(best.trackId) ?: best
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    best
+                                }
+                            } else best
+                            val mapped = enriched.copy(trackId = stub.id)
+                            persistMatchedTrackLightweight(mapped)
+                            mapped.albumId?.let { albumsToHydrate.add(it) }
+                            resolvedIds.add(stub.id)
+                            resolvedAny = true
+                            matchedHere = true
+                        }
+                    }
+                }
+                if (!matchedHere) {
+                    val rawRec = tracksMap[stub.id]
+                    if (rawRec != null) {
+                        val updated = rawRec.copy(tries = (rawRec.tries + 1).coerceAtMost(10))
+                        tracksMap[stub.id] = updated
+                        dao.upsertTracks(
+                            listOf(
+                                TrackEntity(
+                                    updated.id, updated.name, updated.album, updated.dur, updated.isrc,
+                                    updated.artistsJson, updated.hintJson, updated.st, updated.disc, updated.num, updated.tries, updated.u
+                                )
+                            )
+                        )
+                    }
                 }
                 if ((idx + 1) % 10 == 0) rebuildModel()
             }
@@ -1710,7 +2121,13 @@ class SolcoRepository(
             val hydrateList = albumsToHydrate.filter { !it.startsWith("hint:") && albumsMap[it]?.st != "ok" }.take(50)
             hydrateList.forEachIndexed { idx, alId ->
                 _state.update { it.copy(matchProgress = "Copertine ${idx + 1}/${hydrateList.size}") }
-                val loaded = runCatching { ensureAlbumLoaded(alId) }.getOrDefault(false)
+                val loaded = try {
+                    ensureAlbumLoaded(alId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
                 if (loaded) hydratedAny = true
             }
 
@@ -1719,7 +2136,13 @@ class SolcoRepository(
             singleArtistDzCandidates.forEachIndexed { idx, t ->
                 enrichedDzIds.add(t.id)
                 _state.update { it.copy(matchProgress = "Feat ${idx + 1}/${singleArtistDzCandidates.size}") }
-                val fullDz = runCatching { musicApi.getDeezerTrack(t.id) }.getOrNull() ?: return@forEachIndexed
+                val fullDz = try {
+                    musicApi.getDeezerTrack(t.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                } ?: return@forEachIndexed
                 if (fullDz.trackArtists.size > 1) {
                     persistMatchedTrackLightweight(fullDz)
                     enrichedFeatsAny = true
@@ -1728,23 +2151,24 @@ class SolcoRepository(
 
             if (resolvedAny || hydratedAny || enrichedFeatsAny) rebuildModel()
         } finally {
-            if (!unresolvedMatcherMutex.isLocked) {
-                _state.update { it.copy(matching = false, matchProgress = "") }
-            }
+            exitMatcher()
         }
     }
 
     private suspend fun persistMatchedTrackLightweight(m: MatchedTrackResult) {
         val now = System.currentTimeMillis()
-        val existingArtists = tracksMap[m.trackId]?.artistsJson
+        val existingRec = tracksMap[m.trackId]
+        val existingArtists = existingRec?.artistsJson
         val existingCount = existingArtists?.let { ModelEngine.parseArtistsList(it).size } ?: 0
         val artistsJson = if (existingCount > m.trackArtists.size && !existingArtists.isNullOrBlank()) {
             existingArtists
         } else {
             encodePairs(m.trackArtists)
         }
+        val finalDur = if (m.durMs > 0L) m.durMs else (existingRec?.dur ?: 0L)
+        val finalIsrc = m.isrc?.takeIf { it.isNotBlank() } ?: existingRec?.isrc
         val te = TrackEntity(
-            id = m.trackId, name = m.title, album = m.albumId, dur = m.durMs, isrc = m.isrc,
+            id = m.trackId, name = m.title, album = m.albumId, dur = finalDur, isrc = finalIsrc,
             artistsJson = artistsJson, hintJson = null, st = "ok", disc = m.disc, num = m.trackNum, tries = 0, u = now
         )
         tracksMap[m.trackId] = te.toRecord()
@@ -1752,8 +2176,8 @@ class SolcoRepository(
         writeAndSync(
             "tracks", m.trackId,
             mapOf(
-                "id" to m.trackId, "name" to m.title, "album" to m.albumId, "dur" to m.durMs,
-                "isrc" to m.isrc, "artists" to artistsJson, "hint" to null, "st" to "ok",
+                "id" to m.trackId, "name" to m.title, "album" to m.albumId, "dur" to finalDur,
+                "isrc" to finalIsrc, "artists" to artistsJson, "hint" to null, "st" to "ok",
                 "disc" to m.disc, "num" to m.trackNum, "tries" to 0
             )
         )
@@ -1826,123 +2250,125 @@ class SolcoRepository(
      * Updates canonical ID AND all merged aliases, then clears Coil's memory cache so changes appear immediately.
      */
     suspend fun refreshArtistImages(force: Boolean = false): Pair<Int, Int> = withContext(Dispatchers.IO) {
-        if (_state.value.refreshingPhotos) return@withContext (0 to 0)
-        val lastRefresh = dao.getMeta("artists_photo_refresh_ms")?.toLongOrNull() ?: 0L
-        val sevenDaysMs = 7L * 24L * 3600L * 1000L
-        if (!force && System.currentTimeMillis() - lastRefresh < sevenDaysMs) return@withContext (0 to 0)
-
-        val model = _state.value.model
-        val stats = _state.value.statsAll
-        val orderedArtists = stats.artist.entries
-            .sortedByDescending { it.value.plays }
-            .mapNotNull { model.artists[it.key] }
-            .filter { it.name.isNotBlank() && it.name != "?" && it.name != "…" }
-
-        if (orderedArtists.isEmpty()) return@withContext (0 to 0)
-
-        val total = orderedArtists.size
-        _state.update { it.copy(refreshingPhotos = true, photoProgress = "0/$total") }
-        val now = System.currentTimeMillis()
-        var updatedCount = 0
-        var checkedCount = 0
-
+        if (!photoRefreshMutex.tryLock()) return@withContext (0 to 0)
         try {
-            val batchToSave = mutableListOf<ArtistEntity>()
+            val lastRefresh = dao.getMeta("artists_photo_refresh_ms")?.toLongOrNull() ?: 0L
+            val sevenDaysMs = 7L * 24L * 3600L * 1000L
+            if (!force && System.currentTimeMillis() - lastRefresh < sevenDaysMs) return@withContext (0 to 0)
 
-            suspend fun flushBatch() {
-                if (batchToSave.isEmpty()) return
-                val snapshot = batchToSave.toList()
-                batchToSave.clear()
-                dao.upsertArtists(snapshot)
-                runCatching {
-                    firebase.batchSetDocuments("artists", snapshot.map { ae ->
+            val model = _state.value.model
+            val stats = _state.value.statsAll
+            val orderedArtists = stats.artist.entries
+                .sortedByDescending { it.value.plays }
+                .mapNotNull { model.artists[it.key] }
+                .filter { it.name.isNotBlank() && it.name != "?" && it.name != "…" }
+
+            if (orderedArtists.isEmpty()) return@withContext (0 to 0)
+
+            val total = orderedArtists.size
+            _state.update { it.copy(refreshingPhotos = true, photoProgress = "0/$total") }
+            val now = System.currentTimeMillis()
+            var updatedCount = 0
+            var checkedCount = 0
+
+            try {
+                val batchToSave = mutableListOf<ArtistEntity>()
+
+                suspend fun flushBatch() {
+                    if (batchToSave.isEmpty()) return
+                    val snapshot = batchToSave.toList()
+                    batchToSave.clear()
+                    dao.upsertArtists(snapshot)
+                    batchWriteAndSync("artists", snapshot.map { ae ->
                         ae.id to mapOf("id" to ae.id, "name" to ae.name, "img" to ae.img, "st" to "ok", "tries" to 0)
                     })
-                }
-                context.imageLoader.memoryCache?.clear()
-                rebuildModel()
-            }
-
-            // Process in fast parallel waves of 6 artists at a time
-            for (wave in orderedArtists.chunked(6)) {
-                val results = coroutineScope {
-                    wave.map { art ->
-                        async {
-                            val spId = when {
-                                TextNormalizer.isSpotifyId(art.id) -> art.id
-                                else -> art.aliases.firstOrNull { TextNormalizer.isSpotifyId(it) }
-                            }
-                            var freshImg: String? = null
-                            var freshName: String? = null
-
-                            // 1. Spotify live oEmbed (works for ALL Spotify artists without API limits/403!)
-                            if (spId != null) {
-                                val oembed = runCatching { musicApi.getSpotifyArtistOEmbedImage(spId) }.getOrNull()
-                                if (oembed != null && !oembed.second.isNullOrBlank()) {
-                                    freshName = oembed.first.takeIf { it.isNotBlank() }
-                                    freshImg = oembed.second
-                                }
-                            }
-
-                            // 2. Fallback to Deezer high-res picture_xl (ranked by nb_fan, empty URLs rejected)
-                            if (freshImg == null) {
-                                val dz = runCatching { musicApi.findDeezerArtistProfile(art.name) }.getOrNull()
-                                if (dz != null && !dz.second.isNullOrBlank()) {
-                                    freshImg = dz.second
-                                }
-                            }
-
-                            Triple(art, freshName, freshImg)
-                        }
-                    }.awaitAll()
+                    context.imageLoader.memoryCache?.clear()
+                    rebuildModel()
                 }
 
-                for ((art, freshName, freshImg) in results) {
-                    checkedCount++
-                    if (!freshImg.isNullOrBlank() && (freshImg != art.img || force)) {
-                        val finalName = freshName?.ifBlank { art.name } ?: art.name
-                        val isChanged = freshImg != art.img
-                        // Update canonical artist AND every alias so no stale alias image ever wins!
-                        val allIds = (listOf(art.id) + art.aliases).distinct()
-                        for (aid in allIds) {
-                            val existing = artistsMap[aid]
-                            if (existing == null || existing.img != freshImg) {
-                                val ae = ArtistEntity(aid, finalName, freshImg, "ok", 0, now)
-                                artistsMap[aid] = ae.toRecord()
-                                batchToSave.add(ae)
+                // Process in fast parallel waves of 6 artists at a time
+                for (wave in orderedArtists.chunked(6)) {
+                    val results = coroutineScope {
+                        wave.map { art ->
+                            async {
+                                val spId = when {
+                                    TextNormalizer.isSpotifyId(art.id) -> art.id
+                                    else -> art.aliases.firstOrNull { TextNormalizer.isSpotifyId(it) }
+                                }
+                                var freshImg: String? = null
+                                var freshName: String? = null
+
+                                // 1. Spotify live oEmbed (works for ALL Spotify artists without API limits/403!)
+                                if (spId != null) {
+                                    val oembed = runCatching { musicApi.getSpotifyArtistOEmbedImage(spId) }.getOrNull()
+                                    if (oembed != null && !oembed.second.isNullOrBlank()) {
+                                        freshName = oembed.first.takeIf { it.isNotBlank() }
+                                        freshImg = oembed.second
+                                    }
+                                }
+
+                                // 2. Fallback to Deezer high-res picture_xl (ranked by nb_fan, empty URLs rejected)
+                                if (freshImg == null) {
+                                    val dz = runCatching { musicApi.findDeezerArtistProfile(art.name) }.getOrNull()
+                                    if (dz != null && !dz.second.isNullOrBlank()) {
+                                        freshImg = dz.second
+                                    }
+                                }
+
+                                Triple(art, freshName, freshImg)
                             }
+                        }.awaitAll()
+                    }
+
+                    for ((art, freshName, freshImg) in results) {
+                        checkedCount++
+                        if (!freshImg.isNullOrBlank() && (freshImg != art.img || force)) {
+                            val finalName = freshName?.ifBlank { art.name } ?: art.name
+                            val isChanged = freshImg != art.img
+                            // Update canonical artist AND every alias so no stale alias image ever wins!
+                            val allIds = (listOf(art.id) + art.aliases).distinct()
+                            for (aid in allIds) {
+                                val existing = artistsMap[aid]
+                                if (existing == null || existing.img != freshImg) {
+                                    val ae = ArtistEntity(aid, finalName, freshImg, "ok", 0, now)
+                                    artistsMap[aid] = ae.toRecord()
+                                    batchToSave.add(ae)
+                                }
+                            }
+                            if (isChanged) updatedCount++
                         }
-                        if (isChanged) updatedCount++
+                    }
+
+                    _state.update { it.copy(photoProgress = "$checkedCount/$total") }
+                    if (batchToSave.size >= 18) {
+                        flushBatch()
                     }
                 }
 
-                _state.update { it.copy(photoProgress = "$checkedCount/$total") }
-                if (batchToSave.size >= 18) {
-                    flushBatch()
-                }
+                flushBatch()
+                dao.putMeta(SyncMetaEntity("artists_photo_refresh_ms", now.toString()))
+            } finally {
+                _state.update { it.copy(refreshingPhotos = false, photoProgress = "") }
             }
-
-            flushBatch()
-            dao.putMeta(SyncMetaEntity("artists_photo_refresh_ms", now.toString()))
+            updatedCount to checkedCount
         } finally {
-            _state.update { it.copy(refreshingPhotos = false, photoProgress = "") }
+            photoRefreshMutex.unlock()
         }
-        updatedCount to checkedCount
     }
 
     private suspend fun markNameMatched(nameId: String, trackId: String) {
         val nr = namesMap[nameId] ?: return
         val now = System.currentTimeMillis()
-        val updated = nr.copy(tid = trackId, st = "ok", u = now)
+        val updated = nr.copy(tid = trackId, st = "ok", tries = 0, nt = 0L, u = now)
         namesMap[nameId] = updated
-        dao.upsertNames(listOf(NameEntity(updated.id, updated.k, updated.artist, updated.track, updated.album, updated.tid, "ok", updated.tries, updated.nt, now)))
+        dao.upsertNames(listOf(NameEntity(updated.id, updated.k, updated.artist, updated.track, updated.album, updated.tid, "ok", 0, 0L, now)))
         writeAndSync(
             "names",
             updated.id,
             mapOf(
                 "id" to updated.id, "k" to updated.k, "artist" to updated.artist,
                 "track" to updated.track, "album" to updated.album, "tid" to trackId,
-                "st" to "ok", "tries" to updated.tries, "nt" to updated.nt
+                "st" to "ok", "tries" to 0, "nt" to 0L
             )
         )
     }
@@ -1972,6 +2398,40 @@ class SolcoRepository(
         }
         if (full != null) {
             persistFullAlbum(full)
+            // If Deezer fallback resolved under a different ID than the requested stub albumId,
+            // also hydrate the original albumId record so it doesn't stay stuck as an empty stub!
+            if (full.id != albumId && existing != null) {
+                val now = System.currentTimeMillis()
+                val alArtJson = encodePairs(full.artists)
+                val existingTracks = runCatching {
+                    json.parseToJsonElement(existing.tracksJson).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }
+                }.getOrDefault(emptyList())
+                val mergedTrackIds = (existingTracks + full.tracks.map { it.trackId }).distinct()
+                val alTracksJson = buildJsonArray { mergedTrackIds.forEach { add(JsonPrimitive(it)) } }.toString()
+                val ae = AlbumEntity(
+                    id = albumId,
+                    name = existing.name.ifBlank { full.name },
+                    type = full.type.ifBlank { existing.type },
+                    total = maxOf(full.total, existing.total ?: 0, mergedTrackIds.size),
+                    date = full.date.ifBlank { existing.date },
+                    img = existing.img ?: full.img,
+                    artistsJson = if (existing.artistsJson.length > 4) existing.artistsJson else alArtJson,
+                    tracksJson = alTracksJson,
+                    st = "ok",
+                    tries = 0,
+                    u = now
+                )
+                albumsMap[albumId] = ae.toRecord()
+                dao.upsertAlbums(listOf(ae))
+                writeAndSync(
+                    "albums", albumId,
+                    mapOf(
+                        "id" to ae.id, "name" to ae.name, "type" to ae.type, "total" to ae.total,
+                        "date" to ae.date, "img" to ae.img, "artists" to ae.artistsJson, "tracks" to ae.tracksJson,
+                        "st" to "ok", "tries" to 0
+                    )
+                )
+            }
             rebuildModel()
             return@withContext true
         }
@@ -1986,23 +2446,38 @@ class SolcoRepository(
                 // Resolve Apple Music release to Spotify or Deezer album ID so it opens natively in Solco
                 val spCfg = _state.value.spotifyConfig
                 val artist = item.artists.firstOrNull().orEmpty()
-                if (spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()) {
-                    val cands = musicApi.searchSpotifyTracks(spCfg, artist, item.title, item.title)
-                    val alId = cands.firstOrNull()?.albumId
-                    if (alId != null) {
-                        musicApi.getSpotifyAlbum(spCfg, alId)?.let { persistFullAlbum(it); rebuildModel(); return@withContext it.id }
+                // Prefer direct Deezer album lookup first (zero-auth & accurate for albums)
+                val directDzAlId = runCatching { musicApi.searchDeezerAlbumId(artist, item.title) }.getOrNull()
+                if (directDzAlId != null) {
+                    runCatching { musicApi.getDeezerAlbum(directDzAlId) }.getOrNull()?.let {
+                        persistFullAlbum(it); rebuildModel(); return@withContext it.id
                     }
                 }
-                val dzCands = musicApi.searchDeezerTracks(artist, item.title, item.title)
+                if (spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()) {
+                    val cands = runCatching { musicApi.searchSpotifyTracks(spCfg, artist, item.title, item.title) }
+                        .getOrDefault(emptyList())
+                    val alId = cands.firstOrNull()?.albumId
+                    if (alId != null) {
+                        runCatching { musicApi.getSpotifyAlbum(spCfg, alId) }.getOrNull()?.let {
+                            persistFullAlbum(it); rebuildModel(); return@withContext it.id
+                        }
+                    }
+                }
+                val dzCands = runCatching { musicApi.searchDeezerTracks(artist, item.title, item.title) }
+                    .getOrDefault(emptyList())
                 val dzAlId = dzCands.firstOrNull()?.albumId
                 if (dzAlId != null) {
-                    musicApi.getDeezerAlbum(dzAlId)?.let { persistFullAlbum(it); rebuildModel(); return@withContext it.id }
+                    runCatching { musicApi.getDeezerAlbum(dzAlId) }.getOrNull()?.let {
+                        persistFullAlbum(it); rebuildModel(); return@withContext it.id
+                    }
                 }
                 return@withContext null
             }
         }
         if (!albumsMap.containsKey(targetId)) {
             val now = System.currentTimeMillis()
+            val stubArtists = item.artists.filter { it.isNotBlank() }
+                .map { TextNormalizer.syntheticArtistId(it) to it }
             val stub = AlbumEntity(
                 id = targetId,
                 name = item.title,
@@ -2010,7 +2485,7 @@ class SolcoRepository(
                 total = item.tracks,
                 date = item.date,
                 img = item.img,
-                artistsJson = "[]",
+                artistsJson = encodePairs(stubArtists),
                 tracksJson = "[]",
                 st = "stub",
                 tries = 0,
@@ -2068,16 +2543,35 @@ class SolcoRepository(
         if (!alId.isNullOrBlank() && albumsMap[alId]?.st != "ok") {
             val spCfg = _state.value.spotifyConfig
             val full = when {
-                m.source == "sp" && spCfg.id.isNotBlank() && spCfg.secret.isNotBlank() -> musicApi.getSpotifyAlbum(spCfg, alId)
-                m.source == "dz" -> musicApi.getDeezerAlbum(alId)
+                m.source == "sp" && spCfg.id.isNotBlank() && spCfg.secret.isNotBlank() ->
+                    runCatching { musicApi.getSpotifyAlbum(spCfg, alId) }.getOrNull()
+                m.source == "dz" -> runCatching { musicApi.getDeezerAlbum(alId) }.getOrNull()
                 else -> null
             }
             if (full != null) {
                 persistFullAlbum(full)
             } else {
-                val alArtJson = encodePairs(m.albumArtists)
-                val alTracksJson = buildJsonArray { add(JsonPrimitive(m.trackId)) }.toString()
-                val ae = AlbumEntity(alId, m.albumName ?: m.title, m.albumType, m.albumTotal, m.albumDate, m.albumImg, alArtJson, alTracksJson, "part", 0, now)
+                val curAl = albumsMap[alId]
+                val existingIds = curAl?.tracksJson?.let { tj ->
+                    runCatching { json.parseToJsonElement(tj).jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull } }.getOrDefault(emptyList())
+                }.orEmpty()
+                val mergedIds = (existingIds + m.trackId).distinct()
+                val alArtJson = if (curAl != null && curAl.artistsJson.length > 4) curAl.artistsJson else encodePairs(m.albumArtists)
+                val alTracksJson = buildJsonArray { mergedIds.forEach { add(JsonPrimitive(it)) } }.toString()
+                val bestTotal = maxOf(curAl?.total ?: 0, m.albumTotal ?: 0, mergedIds.size)
+                val ae = AlbumEntity(
+                    id = alId,
+                    name = curAl?.name?.takeIf { it.isNotBlank() && it != "…" } ?: (m.albumName ?: m.title),
+                    type = curAl?.type?.ifBlank { m.albumType } ?: m.albumType,
+                    total = bestTotal,
+                    date = curAl?.date?.ifBlank { m.albumDate } ?: m.albumDate,
+                    img = curAl?.img ?: m.albumImg,
+                    artistsJson = alArtJson,
+                    tracksJson = alTracksJson,
+                    st = "part",
+                    tries = 0,
+                    u = now
+                )
                 albumsMap[alId] = ae.toRecord()
                 dao.upsertAlbums(listOf(ae))
                 writeAndSync(
@@ -2095,29 +2589,52 @@ class SolcoRepository(
     private suspend fun persistFullAlbum(full: FullAlbumResult) {
         val now = System.currentTimeMillis()
         val trackEntities = mutableListOf<TrackEntity>()
+        val artistEntities = mutableListOf<ArtistEntity>()
+        val seenNewArtists = HashSet<String>()
+
+        fun collectArtist(aid: String, aname: String) {
+            if (aid.isBlank() || aname.isBlank()) return
+            val cur = artistsMap[aid]
+            if ((cur == null || cur.name == "…" || cur.name == "?") && seenNewArtists.add(aid)) {
+                val ae = ArtistEntity(aid, aname, cur?.img, cur?.st ?: "stub", 0, now)
+                artistsMap[aid] = ae.toRecord()
+                artistEntities.add(ae)
+            }
+        }
+
+        for ((aid, aname) in full.artists) collectArtist(aid, aname)
+
         for (t in full.tracks) {
-            val existingArtists = tracksMap[t.trackId]?.artistsJson
+            for ((aid, aname) in t.trackArtists) collectArtist(aid, aname)
+            val existingRec = tracksMap[t.trackId]
+            val existingArtists = existingRec?.artistsJson
             val existingCount = existingArtists?.let { ModelEngine.parseArtistsList(it).size } ?: 0
             val aj = if (existingCount > t.trackArtists.size && !existingArtists.isNullOrBlank()) {
                 existingArtists
             } else {
                 encodePairs(t.trackArtists)
             }
-            val te = TrackEntity(t.trackId, t.title, full.id, t.durMs, t.isrc, aj, null, "ok", t.disc, t.trackNum, 0, now)
+            val finalDur = if (t.durMs > 0L) t.durMs else (existingRec?.dur ?: 0L)
+            val finalIsrc = t.isrc?.takeIf { it.isNotBlank() } ?: existingRec?.isrc
+            val te = TrackEntity(t.trackId, t.title, full.id, finalDur, finalIsrc, aj, null, "ok", t.disc, t.trackNum, 0, now)
             tracksMap[t.trackId] = te.toRecord()
             trackEntities.add(te)
         }
+        if (artistEntities.isNotEmpty()) {
+            dao.upsertArtists(artistEntities)
+            batchWriteAndSync("artists", artistEntities.map { ae ->
+                ae.id to mapOf("id" to ae.id, "name" to ae.name, "img" to ae.img, "st" to ae.st, "tries" to 0)
+            })
+        }
         if (trackEntities.isNotEmpty()) {
             dao.upsertTracks(trackEntities)
-            runCatching {
-                firebase.batchSetDocuments("tracks", trackEntities.map { te ->
-                    te.id to mapOf(
-                        "id" to te.id, "name" to te.name, "album" to te.album, "dur" to te.dur,
-                        "isrc" to te.isrc, "artists" to te.artistsJson, "hint" to null, "st" to "ok",
-                        "disc" to te.disc, "num" to te.num, "tries" to 0
-                    )
-                })
-            }
+            batchWriteAndSync("tracks", trackEntities.map { te ->
+                te.id to mapOf(
+                    "id" to te.id, "name" to te.name, "album" to te.album, "dur" to te.dur,
+                    "isrc" to te.isrc, "artists" to te.artistsJson, "hint" to null, "st" to "ok",
+                    "disc" to te.disc, "num" to te.num, "tries" to 0
+                )
+            })
         }
 
         val alArtJson = encodePairs(full.artists)
@@ -2143,8 +2660,17 @@ class SolcoRepository(
      * and persists every discovered release in Room so reopening is instant.
      */
     suspend fun scanReleases(force: Boolean = false) = withContext(Dispatchers.IO) {
-        if (_state.value.releaseScan.scanning) return@withContext
-        releaseMutex.withLock {
+        if (!releaseMutex.tryLock()) return@withContext
+        try {
+            val prevScan = _state.value.releaseScan
+            val thirtyMinMs = 30L * 60_000L
+            if (!force && prevScan.lastRunMs > 0L &&
+                System.currentTimeMillis() - prevScan.lastRunMs < thirtyMinMs &&
+                _state.value.releases.isNotEmpty()
+            ) {
+                return@withContext
+            }
+
             val today = MusicApiClients.todayDate()
             val sinceDate = MusicApiClients.daysAgoDate(7)
             val model = _state.value.model
@@ -2173,6 +2699,7 @@ class SolcoRepository(
                         total = allArtists.size,
                         phase = "Scansione di tutti i ${allArtists.size} artisti…",
                         source = sourceLabel,
+                        lastRunMs = prevScan.lastRunMs,
                         error = null
                     )
                 )
@@ -2229,7 +2756,13 @@ class SolcoRepository(
                             art.aliases.any { TextNormalizer.isSpotifyId(it) } -> art.aliases.first { TextNormalizer.isSpotifyId(it) }
                             !spMap[art.id].isNullOrBlank() && spMap[art.id] != "0" -> spMap[art.id]
                             else -> {
-                                val resolved = runCatching { musicApi.findSpotifyArtistId(spCfg, art.name) }.getOrNull()
+                                val resolved = try {
+                                    musicApi.findSpotifyArtistId(spCfg, art.name)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
                                 if (resolved != null) {
                                     spMap[art.id] = resolved
                                     spMapDirty = true
@@ -2238,22 +2771,34 @@ class SolcoRepository(
                             }
                         }
                         if (!spId.isNullOrBlank()) {
-                            val rels = runCatching {
+                            val rels = try {
                                 musicApi.getSpotifyArtistReleases(spCfg, spId, art.name, sinceDate, today)
-                            }.getOrDefault(emptyList())
-                            rels.forEach(::mergeRelease)
-                            foundForArtist = true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (rels != null && rels.isNotEmpty()) {
+                                rels.forEach(::mergeRelease)
+                                foundForArtist = true
+                            }
                         }
                     }
 
-                    // Always fall back to Deezer if Spotify didn't have the artist or isn't configured!
+                    // Always fall back to Deezer if Spotify failed, returned nothing, or isn't configured!
                     if (!foundForArtist) {
                         val dzNumeric = when {
                             art.id.startsWith("dz:") -> art.id.removePrefix("dz:")
                             art.aliases.any { it.startsWith("dz:") } -> art.aliases.first { it.startsWith("dz:") }.removePrefix("dz:")
                             !dzMap[art.id].isNullOrBlank() -> dzMap[art.id]
                             else -> {
-                                val resolved = runCatching { musicApi.findDeezerArtistId(art.name) }.getOrNull()
+                                val resolved = try {
+                                    musicApi.findDeezerArtistId(art.name)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
                                 if (resolved != null) {
                                     dzMap[art.id] = resolved
                                     dzMapDirty = true
@@ -2262,9 +2807,13 @@ class SolcoRepository(
                             }
                         }
                         if (!dzNumeric.isNullOrBlank()) {
-                            val rels = runCatching {
+                            val rels = try {
                                 musicApi.getDeezerArtistReleases(dzNumeric, art.name, sinceDate, today)
-                            }.getOrDefault(emptyList())
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                emptyList()
+                            }
                             rels.forEach(::mergeRelease)
                         }
                     }
@@ -2272,6 +2821,7 @@ class SolcoRepository(
                     // Periodically flush progress to Room + UI every 15 artists so UI updates live!
                     if ((idx + 1) % 15 == 0 || idx == allArtists.lastIndex) {
                         val snapshot = itemsByDedupKey.values
+                            .distinctBy { it.id }
                             .sortedWith(compareByDescending<ReleaseItem> { it.date }.thenByDescending { it.tracks })
                         dao.upsertReleases(snapshot.map {
                             ReleaseCacheEntity(it.id, json.encodeToString(it), it.date, it.seen)
@@ -2280,12 +2830,21 @@ class SolcoRepository(
                     }
                 }
 
-                dao.pruneOldReleases(MusicApiClients.daysAgoDate(21))
+                val finalSnapshot = itemsByDedupKey.values
+                    .distinctBy { it.id }
+                    .sortedWith(compareByDescending<ReleaseItem> { it.date }.thenByDescending { it.tracks })
+                dao.clearReleases()
+                if (finalSnapshot.isNotEmpty()) {
+                    dao.upsertReleases(finalSnapshot.map {
+                        ReleaseCacheEntity(it.id, json.encodeToString(it), it.date, it.seen)
+                    })
+                }
                 if (spMapDirty) putKv("spotify.map", json.encodeToString(spMap))
                 if (dzMapDirty) putKv("deezer.map", json.encodeToString(dzMap))
 
                 _state.update {
                     it.copy(
+                        releases = finalSnapshot,
                         releaseScan = it.releaseScan.copy(
                             scanning = false,
                             phase = "Completato (${allArtists.size} artisti controllati)",
@@ -2293,6 +2852,9 @@ class SolcoRepository(
                         )
                     )
                 }
+            } catch (e: CancellationException) {
+                _state.update { it.copy(releaseScan = it.releaseScan.copy(scanning = false)) }
+                throw e
             } catch (e: Exception) {
                 _state.update {
                     it.copy(
@@ -2303,6 +2865,8 @@ class SolcoRepository(
                     )
                 }
             }
+        } finally {
+            releaseMutex.unlock()
         }
     }
 
@@ -2356,7 +2920,8 @@ class SolcoRepository(
         val nowMs = System.currentTimeMillis()
         val newNames = mutableListOf<NameEntity>()
         val newTrackHints = LinkedHashMap<String, TrackEntity>()
-        val importedRows = mutableListOf<Triple<Long, Long, String>>()
+        data class ImportedRow(val ts: Long, val ms: Long, val ref: String, val fromExtended: Boolean)
+        val importedRows = mutableListOf<ImportedRow>()
 
         for ((_, text) in jsonTexts) {
             val arr = runCatching { json.parseToJsonElement(text).jsonArray }.getOrNull() ?: continue
@@ -2404,16 +2969,21 @@ class SolcoRepository(
                         }
                         "#$nid"
                     }
-                    importedRows.add(Triple(tsSec, ms, ref))
+                    importedRows.add(ImportedRow(tsSec, ms, ref, fromExtended = true))
                     kept++
                 } else if (o.containsKey("endTime") && o.containsKey("msPlayed")) {
-                    // Account data StreamingHistory format
+                    // Account data StreamingHistory format (handles both "YYYY-MM-DD HH:mm" and "YYYY-MM-DD HH:mm:ss")
                     val ms = o["msPlayed"]?.jsonPrimitive?.longOrNull ?: 0L
                     if (ms < ModelEngine.MIN_PLAY_MS) { shortCnt++; continue }
-                    val endTime = o["endTime"]?.jsonPrimitive?.contentOrNull ?: continue
-                    val tsSec = runCatching {
-                        Instant.parse(endTime.replace(" ", "T") + ":00Z").epochSecond
-                    }.getOrNull() ?: continue
+                    val endTime = o["endTime"]?.jsonPrimitive?.contentOrNull?.trim() ?: continue
+                    val normalizedIso = endTime.replace(" ", "T").let { s ->
+                        when {
+                            s.endsWith("Z") -> s
+                            s.length == 16 -> "${s}:00Z"
+                            else -> "${s}Z"
+                        }
+                    }
+                    val tsSec = runCatching { Instant.parse(normalizedIso).epochSecond }.getOrNull() ?: continue
                     val ar = o["artistName"]?.jsonPrimitive?.contentOrNull.orEmpty()
                     val tr = o["trackName"]?.jsonPrimitive?.contentOrNull ?: continue
                     val nk = TextNormalizer.nameKey(ar, tr, "")
@@ -2423,7 +2993,7 @@ class SolcoRepository(
                         namesMap[nid] = ne.toRecord()
                         newNames.add(ne)
                     }
-                    importedRows.add(Triple(tsSec, ms, "#$nid"))
+                    importedRows.add(ImportedRow(tsSec, ms, "#$nid", fromExtended = false))
                     kept++
                 }
             }
@@ -2431,37 +3001,21 @@ class SolcoRepository(
 
         if (newNames.isNotEmpty()) {
             dao.upsertNames(newNames)
-            runCatching {
-                firebase.batchSetDocuments("names", newNames.map { ne ->
-                    ne.id to mapOf(
-                        "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
-                        "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
-                    )
-                })
-            }
         }
-        if (newTrackHints.isNotEmpty()) {
-            val trackList = newTrackHints.values.toList()
+        val trackList = newTrackHints.values.toList()
+        if (trackList.isNotEmpty()) {
             trackList.forEach { tracksMap[it.id] = it.toRecord() }
             dao.upsertTracks(trackList)
-            runCatching {
-                firebase.batchSetDocuments("tracks", trackList.map { te ->
-                    te.id to mapOf(
-                        "id" to te.id, "name" to te.name, "album" to null, "dur" to 0L, "isrc" to null,
-                        "artists" to "[]", "hint" to te.hintJson, "st" to "stub", "disc" to 1, "num" to 0, "tries" to 0
-                    )
-                })
-            }
         }
 
         // Gather all existing Spotify rows so Extended Streaming History cleanly replaces overlapping basic `#nid` rows
         // (matching original Solco behavior — prevents double counting & double hours when upgrading from basic to extended!)
         val existingSpRows = mutableListOf<Triple<Long, Long, String>>()
         for (c in chunksMap.values) {
-            if (c.src != "sp") continue
+            if (c.src != "sp" && !c.id.startsWith("sp:")) continue
             val arr = runCatching { json.parseToJsonElement(c.dataJson).jsonArray }.getOrNull() ?: continue
             for (el in arr) {
-                val r = el.jsonArray
+                val r = el as? JsonArray ?: continue
                 val ts = r.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                 val ms = r.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
                 val ref = r.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
@@ -2469,7 +3023,7 @@ class SolcoRepository(
             }
         }
 
-        fun extRange(rows: List<Triple<Long, Long, String>>): Pair<Long, Long>? {
+        fun extRangeFromTriples(rows: List<Triple<Long, Long, String>>): Pair<Long, Long>? {
             var lo = Long.MAX_VALUE; var hi = Long.MIN_VALUE
             for (r in rows) {
                 if (!r.third.startsWith("#")) {
@@ -2480,26 +3034,26 @@ class SolcoRepository(
             return if (lo <= hi) lo to hi else null
         }
 
-        val newExtRange = extRange(importedRows)
-        val oldExtRange = extRange(existingSpRows)
+        val newExtRange = extRangeFromTriples(importedRows.map { Triple(it.ts, it.ms, it.ref) })
+        val oldExtRange = extRangeFromTriples(existingSpRows)
         fun inRange(ts: Long, range: Pair<Long, Long>?) = range != null && ts in range.first..range.second
 
         // Track (ts, ms) keys of newly imported basic `#nid` rows so re-importing an enriched JSON
         // (e.g. with full featuring artists) cleanly replaces the old `#nid` row at the exact same timestamp!
         val importedBasicTsMs = HashSet<String>()
         for (r in importedRows) {
-            if (r.third.startsWith("#")) importedBasicTsMs.add("${r.first}|${r.second}")
+            if (r.ref.startsWith("#")) importedBasicTsMs.add("${r.ts}|${r.ms}")
         }
 
         val byMonth = LinkedHashMap<String, MutableList<Triple<Long, Long, String>>>()
         val dedupKeys = HashSet<String>()
         val touchedMonths = HashSet<String>()
+        val ymFmt = DateTimeFormatter.ofPattern("yyyy-MM")
 
         fun addRow(row: Triple<Long, Long, String>) {
             val key = "${row.first}|${row.second}|${row.third}"
             if (!dedupKeys.add(key)) return
-            val ym = Instant.ofEpochSecond(row.first).atZone(ZoneId.of("UTC"))
-                .format(DateTimeFormatter.ofPattern("yyyy-MM"))
+            val ym = Instant.ofEpochSecond(row.first).atZone(ZoneId.of("UTC")).format(ymFmt)
             byMonth.getOrPut(ym) { mutableListOf() }.add(row)
         }
 
@@ -2510,23 +3064,20 @@ class SolcoRepository(
                 addRow(r)
             } else {
                 // Month had a basic row superseded by extended history or updated basic JSON -> mark for rewrite
-                touchedMonths.add(
-                    Instant.ofEpochSecond(r.first).atZone(ZoneId.of("UTC"))
-                        .format(DateTimeFormatter.ofPattern("yyyy-MM"))
-                )
+                touchedMonths.add(Instant.ofEpochSecond(r.first).atZone(ZoneId.of("UTC")).format(ymFmt))
             }
         }
         for (r in importedRows) {
-            val isExt = !r.third.startsWith("#")
-            if (isExt || !inRange(r.first, oldExtRange)) {
-                addRow(r)
-                touchedMonths.add(
-                    Instant.ofEpochSecond(r.first).atZone(ZoneId.of("UTC"))
-                        .format(DateTimeFormatter.ofPattern("yyyy-MM"))
-                )
+            val isExt = !r.ref.startsWith("#")
+            // Keep ALL extended rows (including local `#nid` files from Extended Streaming History!)
+            // and keep basic rows outside existing extended range.
+            if (isExt || r.fromExtended || !inRange(r.ts, oldExtRange)) {
+                addRow(Triple(r.ts, r.ms, r.ref))
+                touchedMonths.add(Instant.ofEpochSecond(r.ts).atZone(ZoneId.of("UTC")).format(ymFmt))
             }
         }
 
+        val chunksToSync = mutableListOf<Pair<String, Map<String, Any?>>>()
         for (ym in touchedMonths) {
             val merged = byMonth[ym] ?: mutableListOf()
             merged.sortBy { it.first }
@@ -2539,27 +3090,54 @@ class SolcoRepository(
             val ce = ChunkEntity(chunkId, "sp", dataStr, merged.size, nowMs)
             chunksMap[chunkId] = ce.toRecord()
             dao.upsertChunks(listOf(ce))
-            writeAndSync("chunks", chunkId, mapOf("id" to chunkId, "src" to "sp", "data" to dataStr, "n" to merged.size))
+            chunksToSync.add(chunkId to mapOf("id" to chunkId, "src" to "sp", "data" to dataStr, "n" to merged.size))
         }
 
+        // Rebuild local model IMMEDIATELY so user sees imported plays right away before cloud upload finishes!
         rebuildModel()
+
+        if (newNames.isNotEmpty()) {
+            batchWriteAndSync("names", newNames.map { ne ->
+                ne.id to mapOf(
+                    "id" to ne.id, "k" to ne.k, "artist" to ne.artist, "track" to ne.track,
+                    "album" to ne.album, "tid" to null, "st" to "new", "tries" to 0, "nt" to 0L
+                )
+            })
+        }
+        if (trackList.isNotEmpty()) {
+            batchWriteAndSync("tracks", trackList.map { te ->
+                te.id to mapOf(
+                    "id" to te.id, "name" to te.name, "album" to te.album, "dur" to te.dur, "isrc" to te.isrc,
+                    "artists" to te.artistsJson, "hint" to te.hintJson, "st" to te.st, "disc" to te.disc, "num" to te.num, "tries" to te.tries
+                )
+            })
+        }
+        for ((chunkId, fields) in chunksToSync) {
+            writeAndSync("chunks", chunkId, fields)
+        }
+
         ImportSummary(jsonTexts.size, total, kept, shortCnt, podcastCnt)
     }
 
     // ==================== MANUAL SEARCH FOR PENDING TRACKS ====================
 
-    suspend fun searchTrackCandidates(artist: String, track: String, album: String = ""): List<MatchedTrackResult> {
-        val spCfg = _state.value.spotifyConfig
-        val out = LinkedHashMap<String, MatchedTrackResult>()
-        if (spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()) {
-            musicApi.searchSpotifyTracks(spCfg, artist, track, album).forEach { out.putIfAbsent(it.trackId, it) }
+    suspend fun searchTrackCandidates(artist: String, track: String, album: String = ""): List<MatchedTrackResult> =
+        withContext(Dispatchers.IO) {
+            val spCfg = _state.value.spotifyConfig
+            val out = LinkedHashMap<String, MatchedTrackResult>()
+            if (spCfg.id.isNotBlank() && spCfg.secret.isNotBlank()) {
+                runCatching { musicApi.searchSpotifyTracks(spCfg, artist, track, album) }
+                    .getOrDefault(emptyList())
+                    .forEach { out.putIfAbsent(it.trackId, it) }
+            }
+            runCatching { musicApi.searchDeezerTracks(artist, track, album) }
+                .getOrDefault(emptyList())
+                .forEach { out.putIfAbsent(it.trackId, it) }
+            val aNorm = TextNormalizer.norm(artist)
+            val tClean = TextNormalizer.cleanTrackTitle(track)
+            val alClean = TextNormalizer.cleanAlbumTitle(album)
+            out.values.sortedByDescending { musicApi.matchScore(it, aNorm, tClean, alClean) }
         }
-        musicApi.searchDeezerTracks(artist, track, album).forEach { out.putIfAbsent(it.trackId, it) }
-        val aNorm = TextNormalizer.norm(artist)
-        val tClean = TextNormalizer.cleanTrackTitle(track)
-        val alClean = TextNormalizer.cleanAlbumTitle(album)
-        return out.values.sortedByDescending { musicApi.matchScore(it, aNorm, tClean, alClean) }
-    }
 
     // ==================== JSON SERIALIZATION HELPERS ====================
 

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -83,6 +85,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,6 +121,7 @@ import app.solco.music.ui.components.PeriodChipRow
 import app.solco.music.ui.components.formatDurationShort
 import app.solco.music.ui.components.formatInt
 import app.solco.music.ui.theme.SolcoColors
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.util.UUID
@@ -132,30 +136,62 @@ fun TopScreen(
     onBack: () -> Unit,
     onNavigate: (String) -> Unit
 ) {
-    var kind by remember { mutableStateOf("artist") }
-    var mode by remember { mutableStateOf("mine") } // "mine", "auto"
-    var maxTier by remember { mutableIntStateOf(10) }
+    var kind by rememberSaveable { mutableStateOf("artist") }
+    var mode by rememberSaveable { mutableStateOf("mine") } // "mine", "auto"
+    var maxTier by rememberSaveable { mutableIntStateOf(10) }
     var pickingTier by remember { mutableStateOf<Int?>(null) }
     var pickQuery by remember { mutableStateOf("") }
 
     val model = state.model
     val stats = state.statsAll
-    val userMap = state.topMap[kind].orEmpty()
 
-    val autoRankedIds = remember(model, stats, kind) {
-        when (kind) {
-            "artist" -> stats.artist.entries.sortedByDescending { it.value.plays }.map { it.key }
-            "album" -> stats.album.entries
-                .filter { model.albums[it.key]?.let { al -> al.aliasOf == null && al.total >= ModelEngine.ALBUM_MIN_TRACKS } == true }
-                .sortedByDescending { it.value.totalPlays }.map { it.key }
-            else -> stats.song.entries.sortedByDescending { it.value.plays }.map { it.key }
-        }
+    fun canonicalize(id: String): String = when (kind) {
+        "artist" -> model.artistCanon[id] ?: id
+        "album" -> model.albumCanon[id] ?: id
+        else -> model.songOf[id] ?: id
     }
 
     fun entityInfo(id: String): Triple<String, String?, Boolean>? = when (kind) {
         "artist" -> model.artists[model.artistCanon[id] ?: id]?.let { Triple(it.name, it.img, true) }
         "album" -> model.albums[model.albumCanon[id] ?: id]?.let { Triple(it.name, it.img, false) }
         else -> model.songs[model.songOf[id] ?: id]?.let { Triple(it.title, it.img, false) }
+    }
+
+    // Canonicalize & deduplicate userMap so deleted/aliased IDs don't waste cap slots
+    val rawUserMap = state.topMap[kind].orEmpty()
+    val canonicalUserByTier = remember(rawUserMap, model, kind) {
+        val byTier = LinkedHashMap<Int, MutableList<Pair<String, List<String>>>>()
+        val seenCanon = HashMap<String, Pair<Int, MutableList<String>>>()
+        for ((rawId, tier) in rawUserMap) {
+            val cid = canonicalize(rawId)
+            if (entityInfo(cid) == null) continue
+            val existing = seenCanon[cid]
+            if (existing == null) {
+                val rawKeys = mutableListOf(rawId)
+                seenCanon[cid] = tier to rawKeys
+                byTier.getOrPut(tier) { mutableListOf() }.add(cid to rawKeys)
+            } else {
+                existing.second.add(rawId)
+            }
+        }
+        byTier
+    }
+
+    val autoRankedIds = remember(model, stats, kind) {
+        when (kind) {
+            "artist" -> stats.artist.entries
+                .filter { model.artists[it.key]?.let { a -> a.name.isNotBlank() && a.name != "?" && a.name != "…" } == true }
+                .sortedByDescending { it.value.plays }
+                .map { it.key }
+            "album" -> stats.album.entries
+                .filter { model.albums[it.key]?.let { al -> al.aliasOf == null && al.total >= ModelEngine.ALBUM_MIN_TRACKS } == true }
+                .sortedByDescending { it.value.totalPlays }
+                .map { it.key }
+            else -> stats.song.entries
+                .filter { model.songs[it.key]?.let { s -> s.title.isNotBlank() && s.title != "?" && s.title != "…" } == true }
+                .sortedByDescending { it.value.plays }
+                .map { it.key }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -188,7 +224,14 @@ fun TopScreen(
         }
 
         val topListState = rememberLazyListState()
-        LaunchedEffect(kind, mode, maxTier) { topListState.scrollToItem(0) }
+        var prevTopKey by remember { mutableStateOf<Triple<String, String, Int>?>(null) }
+        LaunchedEffect(kind, mode, maxTier) {
+            val k = Triple(kind, mode, maxTier)
+            if (prevTopKey != null && prevTopKey != k) {
+                topListState.scrollToItem(0)
+            }
+            prevTopKey = k
+        }
 
         LazyColumn(
             state = topListState,
@@ -196,15 +239,14 @@ fun TopScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            var prevTier = 0
             val tiers = ModelEngine.TOP_TIERS.filter { it <= maxTier }
             items(tiers, key = { it }) { tier ->
                 val cap = ModelEngine.TOP_CAPS[tier] ?: 1
-                val itemsInTier = if (mode == "auto") {
+                val itemsInTier: List<Pair<String, List<String>>> = if (mode == "auto") {
                     val start = tiers.filter { it < tier }.sumOf { ModelEngine.TOP_CAPS[it] ?: 0 }
-                    autoRankedIds.drop(start).take(cap)
+                    autoRankedIds.drop(start).take(cap).map { it to listOf(it) }
                 } else {
-                    userMap.filterValues { it == tier }.keys.toList()
+                    canonicalUserByTier[tier].orEmpty()
                 }
                 val tierColor = when (tier) {
                     1 -> SolcoColors.AccentGold
@@ -234,7 +276,7 @@ fun TopScreen(
                         Text("Fascia vuota", style = MaterialTheme.typography.labelSmall)
                     } else {
                         Spacer(Modifier.height(6.dp))
-                        itemsInTier.forEach { eid ->
+                        itemsInTier.forEach { (eid, rawKeys) ->
                             val info = entityInfo(eid) ?: return@forEach
                             Row(
                                 modifier = Modifier
@@ -248,7 +290,10 @@ fun TopScreen(
                                 CoverArt(url = info.second, name = info.first, size = 40.dp, round = info.third)
                                 Text(info.first, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (mode == "mine") {
-                                    IconButton(onClick = { vm.setTopTier(kind, eid, null) }, modifier = Modifier.size(28.dp)) {
+                                    IconButton(
+                                        onClick = { rawKeys.forEach { rk -> vm.setTopTier(kind, rk, null) } },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
                                         Icon(Icons.Rounded.Close, contentDescription = "Rimuovi", tint = SolcoColors.TextMuted, modifier = Modifier.size(16.dp))
                                     }
                                 }
@@ -256,7 +301,6 @@ fun TopScreen(
                         }
                     }
                 }
-                prevTier = tier
             }
         }
     }
@@ -266,12 +310,14 @@ fun TopScreen(
             onDismissRequest = { pickingTier = null },
             containerColor = SolcoColors.BgSurface
         ) {
-            val qNorm = TextNormalizer.norm(pickQuery)
-            val candidates = autoRankedIds.mapNotNull { id ->
-                val info = entityInfo(id) ?: return@mapNotNull null
-                if (qNorm.isNotEmpty() && !TextNormalizer.norm(info.first).contains(qNorm)) return@mapNotNull null
-                id to info
-            }.take(40)
+            val candidates = remember(autoRankedIds, pickQuery, kind, model) {
+                val qNorm = TextNormalizer.norm(pickQuery)
+                autoRankedIds.mapNotNull { id ->
+                    val info = entityInfo(id) ?: return@mapNotNull null
+                    if (qNorm.isNotEmpty() && !TextNormalizer.norm(info.first).contains(qNorm)) return@mapNotNull null
+                    id to info
+                }.take(40)
+            }
 
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("Aggiungi a Top $tier", style = MaterialTheme.typography.titleLarge)
@@ -326,8 +372,19 @@ fun UwuFufuScreen(
     vm: SolcoViewModel,
     onBack: () -> Unit
 ) {
-    var activeId by remember { mutableStateOf<String?>(null) }
-    var creating by remember { mutableStateOf(false) }
+    var activeId by rememberSaveable { mutableStateOf<String?>(null) }
+    var creating by rememberSaveable { mutableStateOf(false) }
+    // Optimistic local tournament copy prevents 1-frame flash on create and dropped rapid duel taps
+    var optimisticActive by remember { mutableStateOf<UwuTournament?>(null) }
+
+    BackHandler(enabled = creating || activeId != null) {
+        if (creating) {
+            creating = false
+        } else {
+            activeId = null
+            optimisticActive = null
+        }
+    }
 
     val model = state.model
     val statsAll = state.statsAll
@@ -408,6 +465,15 @@ fun UwuFufuScreen(
                 }
             }
             base.sortedByDescending { it.second }.map { it.first }
+        }
+
+        // Prune manualSelected whenever period or artist filter narrows the eligible pool
+        LaunchedEffect(allEligibleIds) {
+            if (manualSelected.isNotEmpty()) {
+                val eligibleSet = allEligibleIds.toSet()
+                val pruned = manualSelected.filterTo(LinkedHashSet()) { it in eligibleSet }
+                if (pruned.size != manualSelected.size) manualSelected = pruned
+            }
         }
 
         val requestedCount = countText.toIntOrNull()?.coerceAtLeast(2) ?: 16
@@ -556,7 +622,12 @@ fun UwuFufuScreen(
                         useAll = false
                         countText = raw.filter(Char::isDigit)
                     },
-                    label = { Text("Numero personalizzato (2 – ${formatInt(allEligibleIds.size)})") },
+                    label = {
+                        Text(
+                            if (allEligibleIds.size >= 2) "Numero personalizzato (2 – ${formatInt(allEligibleIds.size)})"
+                            else "Numero personalizzato (${formatInt(allEligibleIds.size)} disponibili)"
+                        )
+                    },
                     placeholder = { Text("Es. 25, 50, 100, 250…") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -672,6 +743,7 @@ fun UwuFufuScreen(
                         created = now,
                         updated = now
                     )
+                    optimisticActive = t
                     vm.saveTournament(t)
                     creating = false
                     activeId = id
@@ -686,21 +758,40 @@ fun UwuFufuScreen(
         return
     }
 
-    val active = activeId?.let { id -> state.tournaments.find { it.id == id } }
+    val stateActive = activeId?.let { id -> state.tournaments.find { it.id == id } }
+    val active = when {
+        activeId == null -> null
+        optimisticActive?.id == activeId && (stateActive == null || (optimisticActive?.updated ?: 0L) >= stateActive.updated) -> optimisticActive
+        else -> stateActive
+    }
     if (active != null) {
         val bracket = remember(active) { ModelEngine.evaluateBracket(active) }
         val participantsCount = remember(active.seed) { active.seed.count { it != null } }
         val totalMatches = (participantsCount - 1).coerceAtLeast(1)
         var confirmDelete by remember { mutableStateOf(false) }
 
-        Column(modifier = Modifier.fillMaxSize().statusBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        fun commitTournament(updated: UwuTournament) {
+            optimisticActive = updated
+            vm.saveTournament(updated)
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 100.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                    IconButton(onClick = { activeId = null }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro") }
+                    IconButton(onClick = { activeId = null; optimisticActive = null }) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro")
+                    }
                     Column {
                         Text(active.name, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
@@ -714,7 +805,7 @@ fun UwuFufuScreen(
                 Row {
                     if (active.picks.isNotEmpty()) {
                         IconButton(onClick = {
-                            vm.saveTournament(active.copy(picks = active.picks.dropLast(1), updated = System.currentTimeMillis()))
+                            commitTournament(active.copy(picks = active.picks.dropLast(1), updated = System.currentTimeMillis()))
                         }) {
                             Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Annulla", tint = SolcoColors.AccentCyan)
                         }
@@ -756,7 +847,7 @@ fun UwuFufuScreen(
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(onClick = {
-                                    vm.saveTournament(active.copy(picks = emptyList(), updated = System.currentTimeMillis()))
+                                    commitTournament(active.copy(picks = emptyList(), updated = System.currentTimeMillis()))
                                 }) {
                                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
@@ -765,7 +856,7 @@ fun UwuFufuScreen(
                                 Button(
                                     onClick = {
                                         val entrants = active.seed.filterNotNull()
-                                        vm.saveTournament(
+                                        commitTournament(
                                             active.copy(
                                                 seed = ModelEngine.buildBracketSeed(entrants, shuffle = true),
                                                 picks = emptyList(),
@@ -812,14 +903,14 @@ fun UwuFufuScreen(
                             }
                         }
                     }
-                    Spacer(Modifier.height(80.dp))
+                    Spacer(Modifier.height(16.dp))
                 }
             } else if (bracket.a != null && bracket.b != null) {
                 val entA = resolveEntity(active.kind, bracket.a)
                 val entB = resolveEntity(active.kind, bracket.b)
                 Column(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     DuelCard(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -829,7 +920,7 @@ fun UwuFufuScreen(
                         round = entA.round,
                         accent = SolcoColors.AccentViolet,
                         onPick = {
-                            vm.saveTournament(active.copy(picks = active.picks + 0, updated = System.currentTimeMillis()))
+                            commitTournament(active.copy(picks = active.picks + 0, updated = System.currentTimeMillis()))
                         }
                     )
                     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -850,7 +941,7 @@ fun UwuFufuScreen(
                         round = entB.round,
                         accent = SolcoColors.AccentCyan,
                         onPick = {
-                            vm.saveTournament(active.copy(picks = active.picks + 1, updated = System.currentTimeMillis()))
+                            commitTournament(active.copy(picks = active.picks + 1, updated = System.currentTimeMillis()))
                         }
                     )
                 }
@@ -866,6 +957,7 @@ fun UwuFufuScreen(
                     TextButton(onClick = {
                         vm.deleteTournament(active.id)
                         activeId = null
+                        optimisticActive = null
                         confirmDelete = false
                     }) { Text("Elimina", color = SolcoColors.AccentCoral) }
                 },
@@ -915,7 +1007,7 @@ fun UwuFufuScreen(
                 items(state.tournaments, key = { it.id }) { t ->
                     val b = remember(t) { ModelEngine.evaluateBracket(t) }
                     val champ = b.champion?.let { resolveEntity(t.kind, it) }
-                    GlassCard(onClick = { activeId = t.id }, glowBorder = b.done, accentColor = SolcoColors.AccentGold) {
+                    GlassCard(onClick = { activeId = t.id; optimisticActive = t }, glowBorder = b.done, accentColor = SolcoColors.AccentGold) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             if (champ != null) {
                                 CoverArt(url = champ.img, name = champ.title, size = 50.dp, round = champ.round)
@@ -994,7 +1086,27 @@ fun PendingScreen(
     var searchResults by remember { mutableStateOf<List<MatchedTrackResult>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var customQuery by remember { mutableStateOf("") }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
+
+    fun startsAsLocal(entry: UnresolvedEntry): Boolean =
+        entry.artist.equals("File locale", true) ||
+            entry.artist.equals("<unknown>", true) ||
+            entry.artist.equals("unknown artist", true) ||
+            entry.artist.equals("artista sconosciuto", true) ||
+            entry.artist.equals("sconosciuto", true)
+
+    fun launchCandidateSearch(targetNameId: String, artist: String, track: String, album: String) {
+        searchJob?.cancel()
+        searching = true
+        searchJob = scope.launch {
+            val res = runCatching { vm.searchCandidates(artist, track, album) }.getOrDefault(emptyList())
+            if (selected?.nameId == targetNameId) {
+                searchResults = res
+                searching = false
+            }
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
         Row(
@@ -1042,11 +1154,13 @@ fun PendingScreen(
                     GlassCard(
                         onClick = {
                             selected = item
-                            customQuery = "${item.artist} ${item.track}"
-                            searching = true
-                            scope.launch {
-                                searchResults = vm.searchCandidates(item.artist, item.track, item.album)
+                            customQuery = "${item.artist} ${item.track}".trim()
+                            searchResults = emptyList()
+                            if (startsAsLocal(item)) {
+                                searchJob?.cancel()
                                 searching = false
+                            } else {
+                                launchCandidateSearch(item.nameId, item.artist, item.track, item.album)
                             }
                         },
                         contentPadding = PaddingValues(12.dp)
@@ -1072,11 +1186,7 @@ fun PendingScreen(
 
     selected?.let { entry ->
         var localMode by remember(entry.nameId) {
-            mutableStateOf(
-                entry.artist.equals("File locale", true) ||
-                    entry.artist.equals("<unknown>", true) ||
-                    entry.artist.equals("unknown artist", true)
-            )
+            mutableStateOf(startsAsLocal(entry))
         }
         val cleanInitialTitle = remember(entry.nameId) {
             Regex("\\.(mp3|flac|m4a|wav|ogg|opus|aac|wma)$", RegexOption.IGNORE_CASE)
@@ -1089,7 +1199,11 @@ fun PendingScreen(
         }
 
         ModalBottomSheet(
-            onDismissRequest = { selected = null },
+            onDismissRequest = {
+                searchJob?.cancel()
+                searching = false
+                selected = null
+            },
             containerColor = SolcoColors.BgSurface
         ) {
             Column(
@@ -1108,7 +1222,12 @@ fun PendingScreen(
                 ) {
                     FilterChip(
                         selected = !localMode,
-                        onClick = { localMode = false },
+                        onClick = {
+                            localMode = false
+                            if (searchResults.isEmpty() && !searching) {
+                                launchCandidateSearch(entry.nameId, cleanInitialArtist, cleanInitialTitle, entry.album)
+                            }
+                        },
                         label = { Text("Cerca Spotify / Deezer", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
                         colors = FilterChipDefaults.filterChipColors(
@@ -1142,11 +1261,7 @@ fun PendingScreen(
                             placeholder = { Text("Cerca su Spotify / Deezer…") }
                         )
                         IconButton(onClick = {
-                            searching = true
-                            scope.launch {
-                                searchResults = vm.searchCandidates("", customQuery, "")
-                                searching = false
-                            }
+                            launchCandidateSearch(entry.nameId, "", customQuery, "")
                         }) {
                             Icon(Icons.Rounded.Search, contentDescription = "Cerca", tint = SolcoColors.AccentCyan)
                         }
@@ -1185,6 +1300,7 @@ fun PendingScreen(
                             items(searchResults, key = { it.trackId }) { cand ->
                                 GlassCard(
                                     onClick = {
+                                        searchJob?.cancel()
                                         vm.linkUnresolved(entry.nameId, cand)
                                         selected = null
                                     },
@@ -1221,6 +1337,7 @@ fun PendingScreen(
                         initialDurationMs = 180_000L,
                         confirmLabel = "Salva e collega agli artisti",
                         onConfirm = { title, artists, album, durMs ->
+                            searchJob?.cancel()
                             vm.linkUnresolvedAsLocal(entry.nameId, title, artists, album, durMs)
                             selected = null
                         }
@@ -1229,6 +1346,7 @@ fun PendingScreen(
 
                 TextButton(
                     onClick = {
+                        searchJob?.cancel()
                         vm.ignoreUnresolved(entry.nameId)
                         selected = null
                     },
@@ -1247,14 +1365,25 @@ internal fun parseDurationMmSs(raw: String, fallbackMs: Long = 180_000L): Long {
     if (s.isBlank()) return fallbackMs
     return if (s.contains(":")) {
         val parts = s.split(":")
-        val m = parts.getOrNull(0)?.trim()?.toLongOrNull() ?: return fallbackMs
-        val sec = parts.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
-        ((m * 60L + sec) * 1000L).coerceIn(30_000L, 60L * 60_000L)
+        val totalSec = when (parts.size) {
+            3 -> {
+                val h = parts[0].trim().toLongOrNull() ?: return fallbackMs
+                val m = parts[1].trim().toLongOrNull() ?: return fallbackMs
+                val sec = parts[2].trim().toLongOrNull() ?: 0L
+                h * 3600L + m * 60L + sec
+            }
+            else -> {
+                val m = parts.getOrNull(0)?.trim()?.toLongOrNull() ?: return fallbackMs
+                val sec = parts.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
+                m * 60L + sec
+            }
+        }
+        (totalSec * 1000L).coerceIn(30_000L, 180L * 60_000L)
     } else {
         val v = s.toLongOrNull() ?: return fallbackMs
         // Values <= 15 treated as minutes, otherwise seconds
         val sec = if (v <= 15L) v * 60L else v
-        (sec * 1000L).coerceIn(30_000L, 60L * 60_000L)
+        (sec * 1000L).coerceIn(30_000L, 180L * 60_000L)
     }
 }
 
@@ -1291,33 +1420,34 @@ internal fun LocalTrackEditorForm(
         artists.substringAfterLast(",").trim()
     }
     val alreadyEnteredNorms = remember(artists) {
-        artists.split(",").dropLast(1).map { app.solco.music.domain.TextNormalizer.norm(it) }.toSet()
+        val beforeLast = if (artists.contains(",")) artists.substringBeforeLast(",") else ""
+        TextNormalizer.splitArtistString(beforeLast).map { TextNormalizer.norm(it) }.toSet()
     }
     val artistSuggestions = remember(currentToken, rankedArtists, alreadyEnteredNorms) {
-        val q = app.solco.music.domain.TextNormalizer.norm(currentToken)
+        val q = TextNormalizer.norm(currentToken)
         rankedArtists.filter { a ->
-            val an = app.solco.music.domain.TextNormalizer.norm(a.name)
+            val an = TextNormalizer.norm(a.name)
             an !in alreadyEnteredNorms && (q.isEmpty() || an.contains(q))
         }.take(8)
     }
 
     // Suggest existing albums of the primary typed artist
     val primaryArtistId = remember(artists, rankedArtists) {
-        val first = app.solco.music.domain.TextNormalizer.splitArtistString(artists).firstOrNull().orEmpty()
-        val fn = app.solco.music.domain.TextNormalizer.norm(first)
-        if (fn.isEmpty()) null else rankedArtists.firstOrNull { app.solco.music.domain.TextNormalizer.norm(it.name) == fn }?.id
+        val first = TextNormalizer.splitArtistString(artists).firstOrNull().orEmpty()
+        val fn = TextNormalizer.norm(first)
+        if (fn.isEmpty()) null else rankedArtists.firstOrNull { TextNormalizer.norm(it.name) == fn }?.id
     }
     val albumSuggestions = remember(primaryArtistId, album, state.model.albums) {
         if (primaryArtistId == null) emptyList()
         else {
-            val q = app.solco.music.domain.TextNormalizer.norm(album)
+            val q = TextNormalizer.norm(album)
             state.model.albums.values
                 .filter { al ->
                     al.aliasOf == null &&
                         al.artists.any { it.first == primaryArtistId } &&
-                        (q.isEmpty() || app.solco.music.domain.TextNormalizer.norm(al.name).contains(q))
+                        (q.isEmpty() || TextNormalizer.norm(al.name).contains(q))
                 }
-                .distinctBy { app.solco.music.domain.TextNormalizer.cleanAlbumTitle(it.name) }
+                .distinctBy { TextNormalizer.cleanAlbumTitle(it.name) }
                 .take(6)
         }
     }
@@ -1404,7 +1534,7 @@ internal fun LocalTrackEditorForm(
             ) {
                 albumSuggestions.forEach { al ->
                     FilterChip(
-                        selected = app.solco.music.domain.TextNormalizer.norm(album) == app.solco.music.domain.TextNormalizer.norm(al.name),
+                        selected = TextNormalizer.norm(album) == TextNormalizer.norm(al.name),
                         onClick = { album = al.name },
                         label = { Text(al.name, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     )
@@ -1412,7 +1542,7 @@ internal fun LocalTrackEditorForm(
             }
         }
 
-        val canSave = title.isNotBlank() && app.solco.music.domain.TextNormalizer.splitArtistString(artists).isNotEmpty()
+        val canSave = title.isNotBlank() && TextNormalizer.splitArtistString(artists).isNotEmpty()
         Button(
             onClick = {
                 onConfirm(
@@ -1447,7 +1577,7 @@ fun ImportScreen(
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
-            busy = true; error = null
+            busy = true; error = null; summary = null
             vm.importSpotifyHistory(uris) { sum, err ->
                 summary = sum; error = err; busy = false
             }
@@ -1455,7 +1585,11 @@ fun ImportScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding().padding(16.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1517,25 +1651,27 @@ fun SettingsScreen(
     val sp = state.spotifyConfig
     val goals = state.goalsConfig
 
-    var lbUser by remember(lb) { mutableStateOf(lb.user) }
-    var lbToken by remember(lb) { mutableStateOf(lb.token) }
+    var lbUser by remember(lb.user) { mutableStateOf(lb.user) }
+    var lbToken by remember(lb.token) { mutableStateOf(lb.token) }
     var lbBusy by remember { mutableStateOf(false) }
     var lbErr by remember { mutableStateOf<String?>(null) }
 
-    var lfmUser by remember(lfm) { mutableStateOf(lfm.user) }
-    var lfmKey by remember(lfm) { mutableStateOf(lfm.key) }
+    var lfmUser by remember(lfm.user) { mutableStateOf(lfm.user) }
+    var lfmKey by remember(lfm.key) { mutableStateOf(lfm.key) }
     var lfmBusy by remember { mutableStateOf(false) }
     var lfmErr by remember { mutableStateOf<String?>(null) }
 
-    var spId by remember(sp) { mutableStateOf(sp.id) }
-    var spSecret by remember(sp) { mutableStateOf(sp.secret) }
+    var spId by remember(sp.id) { mutableStateOf(sp.id) }
+    var spSecret by remember(sp.secret) { mutableStateOf(sp.secret) }
     var spBusy by remember { mutableStateOf(false) }
     var spErr by remember { mutableStateOf<String?>(null) }
 
-    var albumStart by remember(goals) { mutableStateOf(goals.album.start.ifBlank { LocalDate.now().toString() }) }
-    var albumPer by remember(goals) { mutableStateOf(goals.album.per.toString()) }
-    var trackStart by remember(goals) { mutableStateOf(goals.track.start.ifBlank { LocalDate.now().toString() }) }
-    var trackPer by remember(goals) { mutableStateOf(goals.track.per.toString()) }
+    var albumStart by remember(goals.album.start) { mutableStateOf(goals.album.start.ifBlank { LocalDate.now().toString() }) }
+    var albumPer by remember(goals.album.per) { mutableStateOf(goals.album.per.toString()) }
+    var trackStart by remember(goals.track.start) { mutableStateOf(goals.track.start.ifBlank { LocalDate.now().toString() }) }
+    var trackPer by remember(goals.track.per) { mutableStateOf(goals.track.per.toString()) }
+    var goalsErr by remember { mutableStateOf<String?>(null) }
+    var confirmLogout by remember { mutableStateOf(false) }
     val paused = goals.pauses.any { it.to == null }
 
     val context = LocalContext.current
@@ -1551,6 +1687,21 @@ fun SettingsScreen(
     var todayDirectCount by remember { mutableIntStateOf(ScrobblerPrefs.getTodayCount(context)) }
     var lastDirectInfo by remember { mutableStateOf(ScrobblerPrefs.getLastScrobbleInfo(context)) }
 
+    fun openAppNotifSettings() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            runCatching {
+                context.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                )
+            }
+        }
+    }
+
     val postNotifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -1560,6 +1711,9 @@ fun SettingsScreen(
             ScrobblerPrefs.setKeepAliveNotificationEnabled(context, true)
             SolcoMediaListenerService.refreshNotification(context)
             vm.showToast("Notifica live silenziosa attivata!")
+        } else {
+            vm.showToast("Abilita le notifiche di Solco nelle impostazioni di sistema")
+            openAppNotifSettings()
         }
     }
 
@@ -1649,8 +1803,12 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = {
+                        if (lbUser.isBlank()) {
+                            lbErr = "Inserisci il tuo username ListenBrainz"
+                            return@Button
+                        }
                         lbBusy = true; lbErr = null
-                        vm.saveListenBrainz(lbUser, lbToken) { err -> lbErr = err; lbBusy = false }
+                        vm.saveListenBrainz(lbUser.trim(), lbToken.trim()) { err -> lbErr = err; lbBusy = false }
                     },
                     enabled = !lbBusy,
                     modifier = Modifier.fillMaxWidth(),
@@ -1924,8 +2082,12 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = {
+                        if (lfmUser.isBlank() || lfmKey.isBlank()) {
+                            lfmErr = "Inserisci sia username sia API Key Last.fm"
+                            return@Button
+                        }
                         lfmBusy = true; lfmErr = null
-                        vm.saveLastFm(lfmUser, lfmKey) { err -> lfmErr = err; lfmBusy = false }
+                        vm.saveLastFm(lfmUser.trim(), lfmKey.trim()) { err -> lfmErr = err; lfmBusy = false }
                     },
                     enabled = !lfmBusy,
                     modifier = Modifier.fillMaxWidth()
@@ -1960,8 +2122,12 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Button(
                     onClick = {
+                        if (spId.isBlank() || spSecret.isBlank()) {
+                            spErr = "Inserisci sia Client ID sia Client Secret"
+                            return@Button
+                        }
                         spBusy = true; spErr = null
-                        vm.saveSpotify(spId, spSecret) { err -> spErr = err; spBusy = false }
+                        vm.saveSpotify(spId.trim(), spSecret.trim()) { err -> spErr = err; spBusy = false }
                     },
                     enabled = !spBusy,
                     modifier = Modifier.fillMaxWidth()
@@ -1977,22 +2143,56 @@ fun SettingsScreen(
                 Text("Obiettivi giornalieri", style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = albumStart, onValueChange = { albumStart = it }, label = { Text("Inizio album") }, singleLine = true, modifier = Modifier.weight(1.4f))
-                    OutlinedTextField(value = albumPer, onValueChange = { albumPer = it }, label = { Text("Album/g") }, singleLine = true, modifier = Modifier.weight(0.8f))
+                    OutlinedTextField(
+                        value = albumStart,
+                        onValueChange = { albumStart = it; goalsErr = null },
+                        label = { Text("Inizio album (AAAA-MM-GG)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.4f)
+                    )
+                    OutlinedTextField(
+                        value = albumPer,
+                        onValueChange = { albumPer = it.filter(Char::isDigit); goalsErr = null },
+                        label = { Text("Album/g") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(0.8f)
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = trackStart, onValueChange = { trackStart = it }, label = { Text("Inizio singoli") }, singleLine = true, modifier = Modifier.weight(1.4f))
-                    OutlinedTextField(value = trackPer, onValueChange = { trackPer = it }, label = { Text("Singoli/g") }, singleLine = true, modifier = Modifier.weight(0.8f))
+                    OutlinedTextField(
+                        value = trackStart,
+                        onValueChange = { trackStart = it; goalsErr = null },
+                        label = { Text("Inizio singoli (AAAA-MM-GG)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.4f)
+                    )
+                    OutlinedTextField(
+                        value = trackPer,
+                        onValueChange = { trackPer = it.filter(Char::isDigit); goalsErr = null },
+                        label = { Text("Singoli/g") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(0.8f)
+                    )
                 }
+                goalsErr?.let { Text(it, color = SolcoColors.AccentCoral, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
+                            val aDate = runCatching { LocalDate.parse(albumStart.trim()).toString() }.getOrNull()
+                            val tDate = runCatching { LocalDate.parse(trackStart.trim()).toString() }.getOrNull()
+                            if (aDate == null || tDate == null) {
+                                goalsErr = "Usa il formato data AAAA-MM-GG (es. ${LocalDate.now()})"
+                                return@Button
+                            }
+                            goalsErr = null
                             vm.saveGoals(
                                 goals.copy(
-                                    album = GoalRule(albumStart, albumPer.toIntOrNull()?.coerceAtLeast(1) ?: 1),
-                                    track = GoalRule(trackStart, trackPer.toIntOrNull()?.coerceAtLeast(1) ?: 1)
+                                    album = GoalRule(aDate, albumPer.toIntOrNull()?.coerceIn(1, 50) ?: 1),
+                                    track = GoalRule(tDate, trackPer.toIntOrNull()?.coerceIn(1, 50) ?: 1)
                                 )
                             )
                         },
@@ -2039,11 +2239,18 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = { vm.resolveUnknownTracksNow() },
+                    enabled = !state.matching,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = SolcoColors.AccentViolet, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Ripara brani e artisti senza nome", color = SolcoColors.AccentViolet)
+                    if (state.matching) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = SolcoColors.AccentViolet, strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(state.matchProgress.ifBlank { "Riparazione in corso…" }, color = SolcoColors.AccentViolet)
+                    } else {
+                        Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = SolcoColors.AccentViolet, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Ripara brani e artisti senza nome", color = SolcoColors.AccentViolet)
+                    }
                 }
             }
         }
@@ -2055,7 +2262,7 @@ fun SettingsScreen(
                 Text(state.userEmail.orEmpty(), style = MaterialTheme.typography.bodyMedium, color = SolcoColors.AccentCyan)
                 Spacer(Modifier.height(10.dp))
                 OutlinedButton(
-                    onClick = { vm.signOut() },
+                    onClick = { confirmLogout = true },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, tint = SolcoColors.AccentCoral, modifier = Modifier.size(18.dp))
@@ -2064,5 +2271,22 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (confirmLogout) {
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            title = { Text("Uscire dall'account?") },
+            text = { Text("Verrai disconnesso da ${state.userEmail.orEmpty()} e la cache locale su questo telefono verrà pulita.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmLogout = false
+                    vm.signOut()
+                }) { Text("Esci", color = SolcoColors.AccentCoral, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmLogout = false }) { Text("Annulla") }
+            }
+        )
     }
 }

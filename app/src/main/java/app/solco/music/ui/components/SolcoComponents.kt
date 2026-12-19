@@ -97,10 +97,11 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.round
 
-private val itNumFmt: NumberFormat = NumberFormat.getIntegerInstance(Locale.ITALY)
+private val itNumFmt: ThreadLocal<NumberFormat> =
+    ThreadLocal.withInitial { NumberFormat.getIntegerInstance(Locale.ITALY) }
 
-fun formatInt(n: Long): String = itNumFmt.format(n)
-fun formatInt(n: Int): String = itNumFmt.format(n)
+fun formatInt(n: Long): String = (itNumFmt.get() ?: NumberFormat.getIntegerInstance(Locale.ITALY)).format(n)
+fun formatInt(n: Int): String = (itNumFmt.get() ?: NumberFormat.getIntegerInstance(Locale.ITALY)).format(n)
 
 fun formatDurationShort(ms: Long): String {
     if (ms <= 0L) return "0 min"
@@ -572,9 +573,23 @@ fun ReviewEditorSheet(
             putAll(RatingEngine.parseTrackReviews(existing?.tracksJson))
         }
     }
-    val expandedCommentIds = remember { mutableStateMapOf<String, Boolean>() }
+    val expandedCommentIds = remember {
+        mutableStateMapOf<String, Boolean>().apply {
+            trackReviews.forEach { (k, v) -> if (!v.text.isNullOrBlank()) this[k] = true }
+        }
+    }
 
     val calcScore = RatingEngine.computeFromTracks(trackReviews)
+    val parsedDay = remember(day) {
+        val trimmed = day.trim()
+        if (trimmed.isEmpty()) LocalDate.now()
+        else runCatching { LocalDate.parse(trimmed) }.getOrNull()
+    }
+    val dayValid = parsedDay != null
+    val hasAnyContent = (mode == "rating") ||
+        (mode == "mood" && mood != null) ||
+        text.isNotBlank() ||
+        trackReviews.isNotEmpty()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -687,7 +702,7 @@ fun ReviewEditorSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("Brano per brano", style = MaterialTheme.typography.titleMedium)
                             Text(
                                 text = "Media pesata sulla lunghezza (album corti leggermente sotto a quelli lunghi)",
@@ -702,7 +717,7 @@ fun ReviewEditorSheet(
 
                 items(albumTracks, key = { it.songId }) { tr ->
                     val cur = trackReviews[tr.songId] ?: TrackReviewEntry()
-                    val showComment = expandedCommentIds[tr.songId] == true || !cur.text.isNullOrBlank()
+                    val showComment = expandedCommentIds[tr.songId] == true
                     val moodObj = Mood.fromValue(cur.mood)
                     GlassCard(
                         contentPadding = PaddingValues(10.dp),
@@ -739,7 +754,7 @@ fun ReviewEditorSheet(
                                 Icon(
                                     Icons.Rounded.Edit,
                                     contentDescription = "Commento",
-                                    tint = if (showComment) SolcoColors.AccentCyan else SolcoColors.TextMuted,
+                                    tint = if (showComment || !cur.text.isNullOrBlank()) SolcoColors.AccentCyan else SolcoColors.TextMuted,
                                     modifier = Modifier.size(16.dp)
                                 )
                             }
@@ -781,6 +796,10 @@ fun ReviewEditorSheet(
                     value = day,
                     onValueChange = { day = it },
                     label = { Text("Data (AAAA-MM-GG)") },
+                    isError = !dayValid,
+                    supportingText = if (!dayValid) {
+                        { Text("Formato richiesto: AAAA-MM-GG (es. 2026-12-18)", color = SolcoColors.AccentCoral) }
+                    } else null,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     colors = OutlinedTextFieldDefaults.colors(
@@ -797,10 +816,11 @@ fun ReviewEditorSheet(
                             if (mode == "rating") rating else null,
                             if (mode == "mood") mood else null,
                             text.trim(),
-                            day.ifBlank { LocalDate.now().toString() },
+                            (parsedDay ?: LocalDate.now()).toString(),
                             trackReviews.toMap()
                         )
                     },
+                    enabled = dayValid && hasAnyContent,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp),

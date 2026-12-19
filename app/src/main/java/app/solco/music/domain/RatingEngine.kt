@@ -5,12 +5,14 @@ import app.solco.music.data.model.ReviewRecord
 import app.solco.music.data.model.TrackReviewEntry
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.Locale
 import kotlin.math.round
 
 data class CalculatedTrackScore(
     val score: Double,
     val ratedCount: Int,
-    val rawAverage: Double
+    val rawAverage: Double,
+    val rawBayesian: Double = score
 )
 
 /**
@@ -60,12 +62,13 @@ object RatingEngine {
         val n = moods.size
         val sum = moods.sumOf { it.baseScore }
         val rawAvg = sum / n
-        val bayesian = (sum + PRIOR_WEIGHT * PRIOR_NEUTRAL) / (n + PRIOR_WEIGHT)
+        val bayesian = ((sum + PRIOR_WEIGHT * PRIOR_NEUTRAL) / (n + PRIOR_WEIGHT)).coerceIn(1.0, 10.0)
         val rounded = (round(bayesian * 10.0) / 10.0).coerceIn(1.0, 10.0)
         return CalculatedTrackScore(
             score = rounded,
             ratedCount = n,
-            rawAverage = round(rawAvg * 10.0) / 10.0
+            rawAverage = round(rawAvg * 10.0) / 10.0,
+            rawBayesian = bayesian
         )
     }
 
@@ -74,13 +77,15 @@ object RatingEngine {
 
     /**
      * Exact score used for sorting reviews from highest to lowest.
-     * IMPORTANT: Always independent of whether the user hides the calculated score visually!
+     * Uses unrounded [CalculatedTrackScore.rawBayesian] to avoid rounding ties between albums of different lengths,
+     * and stays consistent with [displayScore] precedence (calculated tracks > explicit numeric rating > mood).
      */
     fun sortScore(review: ReviewRecord): Double {
         val fromTracks = computeFromTracksJson(review.tracksJson)
-        if (fromTracks != null) return fromTracks.score
+        if (fromTracks != null) return fromTracks.rawBayesian
+        review.rating?.let { return it }
         Mood.fromValue(review.mood)?.let { return it.baseScore }
-        return review.rating ?: -1.0
+        return -1.0
     }
 
     /**
@@ -96,6 +101,6 @@ object RatingEngine {
 
     fun formatScore(score: Double): String {
         val rounded = round(score * 10.0) / 10.0
-        return if (rounded % 1.0 == 0.0) rounded.toInt().toString() else "%.1f".format(rounded)
+        return if (rounded % 1.0 == 0.0) rounded.toInt().toString() else String.format(Locale.US, "%.1f", rounded)
     }
 }

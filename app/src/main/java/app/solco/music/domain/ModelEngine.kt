@@ -33,6 +33,7 @@ import kotlinx.serialization.json.longOrNull
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.random.Random
@@ -134,7 +135,7 @@ object ModelEngine {
 
         fun registerArtist(id: String?, name: String?, img: String?, real: Boolean) {
             val cleanName = name?.trim().orEmpty()
-            val keyId = id?.takeIf { it.isNotBlank() } ?: if (cleanName.isNotEmpty()) {
+            val keyId = id?.takeIf { it.isNotBlank() } ?: if (TextNormalizer.norm(cleanName).isNotEmpty()) {
                 TextNormalizer.syntheticArtistId(cleanName)
             } else return
             val existing = rawArtists[keyId]
@@ -160,10 +161,10 @@ object ModelEngine {
         }
         for (t in raw.tracks.values) {
             for ((aid, aname) in parseArtistsList(t.artistsJson)) {
-                if (aid == null && (aname.contains(",") || aname.contains(" & "))) {
+                if (aid == null) {
                     TextNormalizer.splitArtistString(aname).forEach { registerArtist(null, it, null, false) }
                 } else {
-                    registerArtist(aid, aname, null, aid != null)
+                    registerArtist(aid, aname, null, true)
                 }
             }
             parseTrackHint(t.hintJson)?.an?.let { rawAn ->
@@ -172,14 +173,18 @@ object ModelEngine {
             TextNormalizer.extractFeaturingArtists(t.name).forEach { registerArtist(null, it, null, false) }
         }
         for (nr in raw.names.values) {
-            if (!nr.tid.isNullOrBlank()) {
+            if (nr.st != "ign" && !nr.tid.isNullOrBlank()) {
                 TextNormalizer.splitArtistString(nr.artist).forEach { registerArtist(null, it, null, false) }
                 TextNormalizer.extractFeaturingArtists(nr.track).forEach { registerArtist(null, it, null, false) }
             }
         }
         for (al in raw.albums.values) {
             for ((aid, aname) in parseArtistsList(al.artistsJson)) {
-                registerArtist(aid, aname, null, aid != null)
+                if (aid == null) {
+                    TextNormalizer.splitArtistString(aname).forEach { registerArtist(null, it, null, false) }
+                } else {
+                    registerArtist(aid, aname, null, true)
+                }
             }
         }
 
@@ -227,12 +232,13 @@ object ModelEngine {
         fun resolveArtistPair(pair: Pair<String?, String>): Pair<String, String> {
             val rawId = pair.first?.takeIf { it.isNotBlank() }
             val name = pair.second.trim()
+            val normName = TextNormalizer.norm(name)
             val canonId = when {
                 rawId != null && artistCanon.containsKey(rawId) -> artistCanon[rawId]!!
-                name.isNotEmpty() -> {
+                normName.isNotEmpty() -> {
                     val syn = TextNormalizer.syntheticArtistId(name)
                     artistCanon[syn] ?: run {
-                        val existingByName = byNormName[TextNormalizer.norm(name)]?.firstOrNull()?.id
+                        val existingByName = byNormName[normName]?.firstOrNull()?.id
                         existingByName ?: syn.also {
                             artistCanon[it] = it
                             artistsMap[it] = ResolvedArtist(it, name, null, false)
@@ -268,9 +274,10 @@ object ModelEngine {
             )
         }
 
-        // Index ALL NameRecords by resolved tid so stub/nameless tracks never display "?" AND keep every featuring artist!
+        // Index ALL non-ignored NameRecords by resolved tid so stub/nameless tracks never display "?" AND keep every featuring artist!
         val namesByTid = HashMap<String, MutableList<NameRecord>>()
         for (nr in raw.names.values) {
+            if (nr.st == "ign") continue
             val tid = nr.tid
             if (!tid.isNullOrBlank() && (nr.track.isNotBlank() || nr.artist.isNotBlank())) {
                 namesByTid.getOrPut(tid) { mutableListOf() }.add(nr)
@@ -283,7 +290,7 @@ object ModelEngine {
             val fallbackName = linkedNames.firstOrNull { it.track.isNotBlank() } ?: linkedNames.firstOrNull()
             val rawPairs = mutableListOf<Pair<String?, String>>()
             for ((aid, aname) in parseArtistsList(t.artistsJson)) {
-                if (aid == null && (aname.contains(",") || aname.contains(" & "))) {
+                if (aid == null) {
                     TextNormalizer.splitArtistString(aname).forEach { rawPairs.add(null to it) }
                 } else {
                     rawPairs.add(aid to aname)
@@ -330,6 +337,12 @@ object ModelEngine {
             )
         }
         for (t in raw.tracks.values) addTrack(t)
+        // Ensure stub tracks referenced by resolved NameRecords exist BEFORE Section 3b album linking
+        for (tid in namesByTid.keys) {
+            if (!tracksMap.containsKey(tid)) {
+                addTrack(TrackRecord(id = tid, name = "…", st = "stub"))
+            }
+        }
 
         // 3b. Instant album linking for imported Spotify stub tracks (using hint.al + canonical artist)
         // and backfill al.tracks for partial/missing albums so newly imported plays count immediately in Album rankings!
@@ -399,15 +412,23 @@ object ModelEngine {
             val cleanHintAl = TextNormalizer.cleanAlbumTitle(hintAl)
             if (cleanHintAl.isBlank()) continue
 
+            val validTrackArtists = t.artists.map { it.first }.filter { it.isNotEmpty() && it != "n:" }
             var existingAlId: String? = null
-            for ((aid, _) in t.artists) {
-                if (aid.isNotEmpty() && aid != "n:") {
-                    existingAlId = existingAlbumByKey["$cleanHintAl|$aid"]
-                    if (existingAlId != null) break
-                }
+            for (aid in validTrackArtists) {
+                existingAlId = existingAlbumByKey["$cleanHintAl|$aid"]
+                if (existingAlId != null) break
             }
+            // Only fall back to title-only unique album match when the track has no known artist OR the album is Various Artists/unattributed
             if (existingAlId == null) {
-                existingAlId = uniqueAlbumByCleanTitle[cleanHintAl]
+                val candAlId = uniqueAlbumByCleanTitle[cleanHintAl]
+                val candAl = candAlId?.let { albumsMap[it] }
+                val candIsCompilationOrUnattributed = candAl != null && (
+                    candAl.artists.isEmpty() ||
+                        candAl.artists.any { it.first == VARIOUS_ARTISTS_ID || it.first == "n:" }
+                    )
+                if (candAlId != null && (validTrackArtists.isEmpty() || candIsCompilationOrUnattributed)) {
+                    existingAlId = candAlId
+                }
             }
 
             if (existingAlId != null) {
@@ -465,7 +486,8 @@ object ModelEngine {
         }
 
         // 4. Enhanced Canonical Album Edition Deduplication
-        // Collapses Standard / Deluxe / Expanded / Remastered / cross-source duplicates!
+        // Collapses Standard / Deluxe / Expanded / Remastered / cross-source duplicates
+        // while NEVER merging a Single (<4 tracks) with a Full Album (>=4 tracks) and preferring Standard over Deluxe!
         val albumCanon = HashMap<String, String>()
         val albumGroups = LinkedHashMap<String, MutableList<ResolvedAlbum>>()
         for (al in albumsMap.values) {
@@ -477,17 +499,36 @@ object ModelEngine {
             }
         }
 
+        fun isFullAlbum(al: ResolvedAlbum): Boolean =
+            al.total >= ALBUM_MIN_TRACKS || al.tracks.size >= ALBUM_MIN_TRACKS
+
+        fun isSingleAlbum(al: ResolvedAlbum): Boolean =
+            !isFullAlbum(al) && (al.total > 0 || al.tracks.isNotEmpty())
+
+        fun isDeluxeVariant(name: String): Boolean {
+            val rawNorm = TextNormalizer.norm(name)
+            val cleaned = TextNormalizer.cleanAlbumTitle(name)
+            return rawNorm.isNotEmpty() && cleaned.isNotEmpty() && rawNorm != cleaned
+        }
+
         fun albumTrackKeys(al: ResolvedAlbum): Set<String> =
-            al.tracks.map { tid -> TextNormalizer.cleanTrackTitle(tracksMap[tid]?.name ?: tid) }.toSet()
+            al.tracks.mapNotNull { tid ->
+                val trName = tracksMap[tid]?.name
+                if (trName.isNullOrBlank() || trName == "?" || trName == "…" || trName == "Brano sconosciuto") null
+                else TextNormalizer.cleanTrackTitle(trName).takeIf { it.isNotEmpty() }
+            }.toSet()
 
         for ((_, group) in albumGroups) {
             if (group.size < 2) continue
-            // Prefer Spotify ID, status ok, more tracks, has image, older/exact release date
+            // Prefer Full Album over Single, status ok, Standard over Deluxe, Spotify ID, more tracks, has image, earlier release date
             group.sortWith(
-                compareByDescending<ResolvedAlbum> { it.st == "ok" }
+                compareByDescending<ResolvedAlbum> { isFullAlbum(it) }
+                    .thenByDescending { it.st == "ok" }
+                    .thenBy { isDeluxeVariant(it.name) }
                     .thenByDescending { TextNormalizer.isSpotifyId(it.id) }
                     .thenByDescending { it.tracks.size }
                     .thenByDescending { it.img != null }
+                    .thenBy { it.date.ifBlank { "9999" } }
                     .thenBy { it.id }
             )
             data class CanonicalHolder(var album: ResolvedAlbum, val editions: MutableList<String>, val keys: MutableSet<String>)
@@ -496,14 +537,20 @@ object ModelEngine {
             for (cand in group) {
                 val candKeys = albumTrackKeys(cand)
                 val match = holders.find { h ->
-                    when {
-                        // Same exact cleaned album title & same canonical artist, and one is stub/empty -> merge!
-                        candKeys.isEmpty() || h.keys.isEmpty() -> true
-                        else -> {
-                            val overlap = candKeys.count { it in h.keys }
-                            val ratio = overlap.toDouble() / minOf(candKeys.size, h.keys.size).coerceAtLeast(1)
-                            ratio >= 0.70
-                        }
+                    val hFull = isFullAlbum(h.album)
+                    val cFull = isFullAlbum(cand)
+                    val hSingle = isSingleAlbum(h.album)
+                    val cSingle = isSingleAlbum(cand)
+                    // NEVER collapse a 1-track Single into a multi-track Album (or vice versa)!
+                    if ((hFull && cSingle) || (cFull && hSingle)) {
+                        false
+                    } else if (candKeys.isEmpty() || h.keys.isEmpty()) {
+                        // Same cleaned album title & artist, and one side is an unhydrated stub with no tracks
+                        true
+                    } else {
+                        val overlap = candKeys.count { it in h.keys }
+                        val ratio = overlap.toDouble() / minOf(candKeys.size, h.keys.size).coerceAtLeast(1)
+                        ratio >= 0.70
                     }
                 }
                 if (match != null) {
@@ -512,12 +559,21 @@ object ModelEngine {
                     albumCanon[cand.id] = match.album.id
                     albumsMap[cand.id] = cand.copy(aliasOf = match.album.id)
                     val bestImg = match.album.img ?: cand.img
-                    val bestDate = match.album.date.ifBlank { cand.date }
-                    val mergedTracks = if (match.album.tracks.isEmpty() && cand.tracks.isNotEmpty()) cand.tracks else match.album.tracks
+                    val bestDate = listOf(match.album.date, cand.date)
+                        .filter { it.isNotBlank() }
+                        .minOrNull().orEmpty()
+                    val adoptedTracks = match.album.tracks.isEmpty() && cand.tracks.isNotEmpty()
+                    val mergedTracks = if (adoptedTracks) cand.tracks else match.album.tracks
+                    val mergedTotal = if (adoptedTracks) {
+                        maxOf(match.album.total, cand.total, cand.tracks.size)
+                    } else {
+                        match.album.total
+                    }
                     match.album = match.album.copy(
                         img = bestImg,
                         date = bestDate,
                         tracks = mergedTracks,
+                        total = mergedTotal,
                         editions = match.editions.toList()
                     )
                     albumsMap[match.album.id] = match.album
@@ -537,7 +593,7 @@ object ModelEngine {
         val locChunks = mutableListOf<ChunkRecord>()
         for (c in raw.chunks.values) {
             when {
-                c.src == "sp" -> spChunks.add(c)
+                c.src == "sp" || c.id.startsWith("sp:") -> spChunks.add(c)
                 c.src == "man" || c.id.startsWith("man:") -> manChunks.add(c)
                 c.src == "lb" || c.id.startsWith("lb:") -> lbChunks.add(c)
                 c.src == "loc" || c.id.startsWith("loc:") -> locChunks.add(c)
@@ -551,11 +607,10 @@ object ModelEngine {
             runCatching {
                 val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
                 for (el in arr) {
-                    val row = el.jsonArray
+                    val row = el as? JsonArray ?: continue
                     val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                     val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
                     val ref = row.getOrNull(2)?.jsonPrimitive?.contentOrNull ?: continue
-                    if (ts > spCutoff) spCutoff = ts
                     spRawRows.add(Triple(ts, ms, ref))
                 }
             }
@@ -593,6 +648,7 @@ object ModelEngine {
         val spSeenKeys = HashSet<String>()
         for ((ts, ms, ref) in spRawRows) {
             if (ms < MIN_PLAY_MS) continue
+            if (ts > spCutoff) spCutoff = ts
             if (!spSeenKeys.add("$ts|$ms|$ref")) continue
             val playTs = ts - (ms / 1000.0).roundToLong()
             if (ref.startsWith("#")) {
@@ -617,7 +673,7 @@ object ModelEngine {
             runCatching {
                 val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
                 for (el in arr) {
-                    val row = el.jsonArray
+                    val row = el as? JsonArray ?: continue
                     val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                     val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
                     val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
@@ -626,13 +682,15 @@ object ModelEngine {
             }
         }
 
+        val lfmSeen = HashSet<String>()
         for (chunk in lfmChunks) {
             runCatching {
                 val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
                 for (el in arr) {
-                    val row = el.jsonArray
+                    val row = el as? JsonArray ?: continue
                     val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                     val nid = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+                    if (!lfmSeen.add("$ts:$nid")) continue
                     if (spCutoff > 0L && ts < spCutoff - CUTOFF_GRACE_SEC) continue
                     val (ignored, tid) = resolveName(nid)
                     if (ignored) continue
@@ -647,8 +705,9 @@ object ModelEngine {
         }
 
         // Collect ListenBrainz ('lb:') and direct Android MediaSession ('loc:') separately so:
-        // - Cross-source duplicates (Spotify/Last.fm vs LB vs Direct) are cleanly removed
+        // - Cross-source duplicates (Spotify/Last.fm vs LB vs Direct) are cleanly removed 1:1
         // - Back-to-back repeats of short songs (<5 min) within the SAME source are NEVER dropped!
+        // - Unresolved plays captured by BOTH LB and Direct are not double-counted.
         val lbCandidatePlays = mutableListOf<PlayEvent>()
         val locCandidatePlays = mutableListOf<PlayEvent>()
         if (lbChunks.isNotEmpty() || locChunks.isNotEmpty()) {
@@ -656,13 +715,14 @@ object ModelEngine {
             for (p in plays) {
                 p.nameId?.let { baseByNid.getOrPut(it) { mutableListOf() }.add(p.ts) }
             }
-            fun collectSource(chunks: List<ChunkRecord>, target: MutableList<PlayEvent>) {
+            val lbUnresByNid = HashMap<String, MutableList<Long>>()
+            fun collectSource(chunks: List<ChunkRecord>, target: MutableList<PlayEvent>, isLoc: Boolean) {
                 val seen = HashSet<String>()
                 for (chunk in chunks) {
                     runCatching {
                         val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
                         for (el in arr) {
-                            val row = el.jsonArray
+                            val row = el as? JsonArray ?: continue
                             val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                             val nid = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
                             if (!seen.add("$ts:$nid")) continue
@@ -670,6 +730,8 @@ object ModelEngine {
                             if (ignored) continue
                             if (baseByNid[nid]?.any { abs(it - ts) <= 300L } == true) continue
                             if (tid == null) {
+                                if (isLoc && lbUnresByNid[nid]?.any { abs(it - ts) <= 180L } == true) continue
+                                if (!isLoc) lbUnresByNid.getOrPut(nid) { mutableListOf() }.add(ts)
                                 addUnresolved(nid, ts)
                                 continue
                             }
@@ -678,8 +740,10 @@ object ModelEngine {
                     }
                 }
             }
-            collectSource(lbChunks, lbCandidatePlays)
-            collectSource(locChunks, locCandidatePlays)
+            collectSource(lbChunks, lbCandidatePlays, isLoc = false)
+            collectSource(locChunks, locCandidatePlays, isLoc = true)
+            lbCandidatePlays.sortBy { it.ts }
+            locCandidatePlays.sortBy { it.ts }
         }
 
         // Ensure stub track exists for every played trackId (including manual, lb, and loc candidates)
@@ -738,15 +802,19 @@ object ModelEngine {
             return al.st == "ok" && al.total < ALBUM_MIN_TRACKS
         }
 
+        // Bucket by (cleanTitle | artistId) across up to first 2 track artists so swapped collab order still links cleanly
         val bySongKey = HashMap<String, MutableList<ResolvedTrack>>()
         for (t in tracksMap.values) {
             if (t.st == "err") continue
             val cleanT = TextNormalizer.cleanTrackTitle(t.name)
             if (cleanT.isBlank() || t.name == "?" || t.name == "…" || t.name == "Brano sconosciuto") continue
-            val firstArtist = t.artists.firstOrNull()?.first ?: continue
-            if (firstArtist == "n:") continue
-            val key = "$cleanT|$firstArtist"
-            bySongKey.getOrPut(key) { mutableListOf() }.add(t)
+            val candidateArtists = t.artists.map { it.first }
+                .filter { it.isNotEmpty() && it != "n:" && it != VARIOUS_ARTISTS_ID }
+                .distinct()
+                .take(2)
+            for (aid in candidateArtists) {
+                bySongKey.getOrPut("$cleanT|$aid") { mutableListOf() }.add(t)
+            }
         }
         for (group in bySongKey.values) {
             if (group.size < 2) continue
@@ -754,25 +822,32 @@ object ModelEngine {
                 for (j in i + 1 until group.size) {
                     val a = group[i]
                     val b = group[j]
-                    if (a.id in splitSet || b.id in splitSet) continue
+                    if (a.id == b.id || a.id in splitSet || b.id in splitSet) continue
                     val sameCanonAlbum = a.albumId != null && b.albumId != null &&
                         (albumCanon[a.albumId] ?: a.albumId) == (albumCanon[b.albumId] ?: b.albumId)
                     if (sameCanonAlbum && a.albumId == b.albumId && a.st != "stub" && b.st != "stub") continue
-                    val closeDur = a.dur > 0 && b.dur > 0 && abs(a.dur - b.dur) <= 6000L
-                    val sameIsrc = !a.isrc.isNullOrBlank() && a.isrc == b.isrc
-                    val stubMerge = (a.st == "stub" || b.st == "stub") &&
+                    val aIsrc = a.isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+                    val bIsrc = b.isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
+                    val sameIsrc = aIsrc != null && aIsrc == bIsrc
+                    val bothHaveDur = a.dur > 0 && b.dur > 0
+                    val closeDur = bothHaveDur && abs(a.dur - b.dur) <= 6_000L
+                    val compatibleDur = !bothHaveDur || abs(a.dur - b.dur) <= 25_000L
+                    val samePrimaryArtist = a.artists.firstOrNull()?.first == b.artists.firstOrNull()?.first
+                    val stubMerge = samePrimaryArtist && (a.st == "stub" || b.st == "stub") &&
                         (sameCanonAlbum || a.albumId == null || b.albumId == null)
-                    if (sameIsrc || closeDur || isSingleTrack(a) || isSingleTrack(b) || sameCanonAlbum || stubMerge) {
+                    val singleOrAlbumMatch = samePrimaryArtist && compatibleDur &&
+                        (isSingleTrack(a) || isSingleTrack(b) || sameCanonAlbum)
+                    if (sameIsrc || closeDur || singleOrAlbumMatch || stubMerge) {
                         union(a.id, b.id)
                     }
                 }
             }
         }
 
-        // ISRC dedup across all tracks
+        // Case-insensitive ISRC dedup across all tracks
         val byIsrc = HashMap<String, String>()
         for (t in tracksMap.values) {
-            val isrc = t.isrc ?: continue
+            val isrc = t.isrc?.trim()?.uppercase()?.takeIf { it.isNotEmpty() } ?: continue
             if (t.id in splitSet) continue
             val prev = byIsrc[isrc]
             if (prev != null) union(prev, t.id) else byIsrc[isrc] = t.id
@@ -794,36 +869,65 @@ object ModelEngine {
             versionBuckets.getOrPut(root) { mutableListOf() }.add(t.id)
         }
 
-        // Cross-source deduplication on CANONICAL songId:
-        // 1. Base (`sp:` / `lfm:`) suppresses `lb:` and `loc:` within +/-300s
+        // Cross-source deduplication on CANONICAL songId with 1:1 timestamp consumption:
+        // 1. Base (`sp:` / `lfm:`) suppresses `lb:` and `loc:` within +/-300s (each base play consumes at most 1 duplicate)
         // 2. Same-source repeats (`lb:` vs `lb:`, `loc:` vs `loc:`) ONLY dedup exact/near double-commits (<=25s),
         //    so replaying any song (<5 min) back-to-back ALWAYS counts every play!
-        // 3. `lb:` suppresses duplicate `loc:` within +/-180s so Melo+ListenBrainz + Direct listener never double-count.
+        // 3. `lb:` suppresses duplicate `loc:` within +/-180s (1:1) so Melo+ListenBrainz + Direct listener never double-count.
+        fun consumeClosestWithin(list: MutableList<Long>?, targetTs: Long, windowSec: Long): Boolean {
+            if (list.isNullOrEmpty()) return false
+            var bestIdx = -1
+            var bestDiff = Long.MAX_VALUE
+            for (idx in list.indices) {
+                val diff = abs(list[idx] - targetTs)
+                if (diff <= windowSec && diff < bestDiff) {
+                    bestDiff = diff
+                    bestIdx = idx
+                }
+            }
+            if (bestIdx >= 0) {
+                list.removeAt(bestIdx)
+                return true
+            }
+            return false
+        }
+
         if (lbCandidatePlays.isNotEmpty() || locCandidatePlays.isNotEmpty()) {
-            val baseByCanonSong = HashMap<String, MutableList<Long>>()
+            val baseForLb = HashMap<String, MutableList<Long>>()
+            val baseForLoc = HashMap<String, MutableList<Long>>()
             for (p in plays) {
                 val sid = songOf[p.trackId] ?: p.trackId
-                baseByCanonSong.getOrPut(sid) { mutableListOf() }.add(p.ts)
+                baseForLb.getOrPut(sid) { mutableListOf() }.add(p.ts)
+                baseForLoc.getOrPut(sid) { mutableListOf() }.add(p.ts)
             }
             val lbByCanonSong = HashMap<String, MutableList<Long>>()
+            val lbForLoc = HashMap<String, MutableList<Long>>()
             for (lp in lbCandidatePlays) {
                 val sid = songOf[lp.trackId] ?: lp.trackId
-                if (baseByCanonSong[sid]?.any { abs(it - lp.ts) <= 300L } == true) continue
+                if (consumeClosestWithin(baseForLb[sid], lp.ts, 300L)) continue
                 if (lbByCanonSong[sid]?.any { abs(it - lp.ts) <= 25L } == true) continue
                 plays.add(lp)
                 lbByCanonSong.getOrPut(sid) { mutableListOf() }.add(lp.ts)
+                lbForLoc.getOrPut(sid) { mutableListOf() }.add(lp.ts)
                 lfmCount++
             }
             val locByCanonSong = HashMap<String, MutableList<Long>>()
             for (lp in locCandidatePlays) {
                 val sid = songOf[lp.trackId] ?: lp.trackId
-                if (baseByCanonSong[sid]?.any { abs(it - lp.ts) <= 300L } == true) continue
-                if (lbByCanonSong[sid]?.any { abs(it - lp.ts) <= 180L } == true) continue
+                if (consumeClosestWithin(baseForLoc[sid], lp.ts, 300L)) continue
+                if (consumeClosestWithin(lbForLoc[sid], lp.ts, 180L)) continue
                 if (locByCanonSong[sid]?.any { abs(it - lp.ts) <= 25L } == true) continue
                 plays.add(lp)
                 locByCanonSong.getOrPut(sid) { mutableListOf() }.add(lp.ts)
                 lfmCount++
             }
+        }
+
+        // Count manual plays per canonical songId for instant O(1) lookup in TrackDetailScreen
+        val manualPlayCounts = HashMap<String, Int>()
+        for (mp in manualPlays) {
+            val canonSid = songOf[mp.trackId] ?: mp.trackId
+            manualPlayCounts[canonSid] = (manualPlayCounts[canonSid] ?: 0) + 1
         }
 
         // Append all manual plays AFTER cross-source dedup so they ALWAYS count and NEVER suppress real scrobbles!
@@ -923,7 +1027,8 @@ object ModelEngine {
             spCount = spCount,
             lfmCount = lfmCount,
             years = years,
-            firstPlay = plays.firstOrNull()?.ts ?: 0L
+            firstPlay = plays.firstOrNull()?.ts ?: 0L,
+            manualPlayCounts = manualPlayCounts
         )
     }
 
@@ -998,18 +1103,27 @@ object ModelEngine {
             var directPlays = 0
             var lastTs = 0L
 
+            val seenDirectTids = HashSet<String>()
             for (edId in al.editions) {
                 val ed = model.albums[edId] ?: continue
-                for (tid in ed.tracks) directPlays += verPlays[tid] ?: 0
+                for (tid in ed.tracks) {
+                    if (seenDirectTids.add(tid)) {
+                        directPlays += verPlays[tid] ?: 0
+                    }
+                }
             }
 
             val seenSongs = LinkedHashSet<String>()
-            val offDiscs = model.discOff[al.id].orEmpty().toSet()
+            val offDiscs = al.editions.flatMap { model.discOff[it].orEmpty() }.toSet()
             val trackPlayPairs = mutableListOf<Pair<Int, String>>()
+            var skippedByDiscOff = 0
 
             for (tid in al.tracks) {
                 val disc = model.tracks[tid]?.disc ?: 1
-                if (disc in offDiscs) continue
+                if (disc in offDiscs) {
+                    skippedByDiscOff++
+                    continue
+                }
                 val sid = model.songOf[tid] ?: tid
                 if (!seenSongs.add(sid)) continue
                 val st = finalSongs[sid]
@@ -1018,6 +1132,16 @@ object ModelEngine {
                 sumPlays += n
                 sumMs += st?.ms ?: 0L
                 if (st != null && st.lastTs > lastTs) lastTs = st.lastTs
+            }
+
+            // Pad missing tracks with 0 plays if album tracklist is still partial (e.g. only 2 of 14 tracks loaded),
+            // so partial albums NEVER falsely report "10x completo"!
+            val expectedTrackCount = maxOf(trackPlayPairs.size, (al.total - skippedByDiscOff).coerceAtLeast(trackPlayPairs.size))
+            if (trackPlayPairs.size < expectedTrackCount) {
+                val missingCount = (expectedTrackCount - trackPlayPairs.size).coerceAtMost(500)
+                for (mIdx in 0 until missingCount) {
+                    trackPlayPairs.add(0 to "__missing_${al.id}_$mIdx")
+                }
             }
 
             // Also count played tracks from alternate/merged editions (e.g. Deluxe/Deezer editions)
@@ -1041,7 +1165,10 @@ object ModelEngine {
             trackPlayPairs.sortWith(compareBy<Pair<Int, String>> { it.first }.thenBy { fnvHash(it.second) })
             val skip = albumSkipAllowance(trackPlayPairs.size)
             val fullPlays = if (trackPlayPairs.isNotEmpty()) trackPlayPairs[skip.coerceAtMost(trackPlayPairs.lastIndex)].first else 0
-            val skippedSet = trackPlayPairs.take(skip).map { it.second }.toSet()
+            val skippedSet = trackPlayPairs.take(skip)
+                .map { it.second }
+                .filter { !it.startsWith("__missing_") }
+                .toSet()
 
             if (directPlays > 0 || sumPlays > 0) {
                 finalAlbums[al.id] = AlbumStat(
@@ -1152,18 +1279,20 @@ object ModelEngine {
     ): GoalProgress {
         val rule = if (entityType == "album") goals.album else goals.track
         val todayStr = today.toString()
-        val startStr = rule.start.ifBlank { todayStr }
+        val minAllowedStart = LocalDate.of(2000, 1, 1)
+        val parsedStart = runCatching { LocalDate.parse(rule.start.trim()) }.getOrDefault(today)
+        val startDate = if (parsedStart.isBefore(minAllowedStart)) minAllowedStart else parsedStart
+        val startStr = startDate.toString()
         val per = rule.per.coerceAtLeast(1)
         val zone = ZoneId.systemDefault()
 
-        data class PauseWindow(val fromMs: Long, val toMs: Long, val d1: String, val d2: String)
+        data class PauseWindow(val fromMs: Long, val toMs: Long, val d1: LocalDate, val d2: LocalDate)
         val pauses = goals.pauses.map { p ->
-            val d1 = Instant.ofEpochMilli(p.from).atZone(zone).toLocalDate().toString()
-            val d2 = if (p.to != null) Instant.ofEpochMilli(p.to).atZone(zone).toLocalDate().toString() else "9999-12-31"
+            val d1 = Instant.ofEpochMilli(p.from).atZone(zone).toLocalDate()
+            val d2 = if (p.to != null) Instant.ofEpochMilli(p.to).atZone(zone).toLocalDate() else today
             PauseWindow(p.from, p.to ?: Long.MAX_VALUE, d1, d2)
         }
 
-        fun isDayPaused(day: String) = pauses.any { day >= it.d1 && day < it.d2 }
         fun isCreatedPaused(createdMs: Long) = pauses.any { createdMs >= it.fromMs && createdMs < it.toMs }
 
         var count = 0
@@ -1175,13 +1304,34 @@ object ModelEngine {
             if (r.day == todayStr) todayCount++
         }
 
-        var elapsed = 0
-        val startDate = runCatching { LocalDate.parse(startStr) }.getOrDefault(today)
-        var cursor = startDate
-        while (cursor.isBefore(today)) {
-            if (!isDayPaused(cursor.toString())) elapsed++
-            cursor = cursor.plusDays(1)
+        // O(P log P) analytical elapsed active-days calculation over [startDate, today)
+        val totalDays = ChronoUnit.DAYS.between(startDate, today).coerceAtLeast(0L)
+        var pausedDays = 0L
+        if (totalDays > 0L && pauses.isNotEmpty()) {
+            val clipped = pauses.mapNotNull { pw ->
+                val cStart = if (pw.d1.isBefore(startDate)) startDate else pw.d1
+                val cEnd = if (pw.d2.isAfter(today)) today else pw.d2
+                if (cStart.isBefore(cEnd)) cStart to cEnd else null
+            }.sortedBy { it.first }
+            var curStart: LocalDate? = null
+            var curEnd: LocalDate? = null
+            for ((s, e) in clipped) {
+                if (curStart == null) {
+                    curStart = s
+                    curEnd = e
+                } else if (!s.isAfter(curEnd!!)) {
+                    if (e.isAfter(curEnd)) curEnd = e
+                } else {
+                    pausedDays += ChronoUnit.DAYS.between(curStart, curEnd)
+                    curStart = s
+                    curEnd = e
+                }
+            }
+            if (curStart != null && curEnd != null) {
+                pausedDays += ChronoUnit.DAYS.between(curStart, curEnd)
+            }
         }
+        val elapsed = (totalDays - pausedDays).coerceAtLeast(0L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val pausedNow = pauses.any { it.toMs == Long.MAX_VALUE }
         return GoalProgress(
             balance = count - elapsed * per,

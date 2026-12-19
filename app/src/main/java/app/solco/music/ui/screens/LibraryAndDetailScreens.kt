@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -24,8 +25,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -34,7 +37,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
@@ -63,6 +65,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.solco.music.data.model.Mood
+import app.solco.music.data.model.NoteRecord
 import app.solco.music.data.model.ReviewRecord
 import app.solco.music.data.repository.SolcoUiSnapshot
 import app.solco.music.domain.ModelEngine
@@ -94,6 +98,45 @@ import app.solco.music.ui.components.formatDurationShort
 import app.solco.music.ui.components.formatInt
 import app.solco.music.ui.components.formatTrackMs
 import app.solco.music.ui.theme.SolcoColors
+
+private fun findCanonicalReview(
+    reviews: Map<String, ReviewRecord>,
+    et: String,
+    canonId: String,
+    aliasIds: Collection<String> = emptyList()
+): ReviewRecord? {
+    var best = reviews["$et:$canonId"]?.takeIf { it.del == 0 }
+    var bestTs = best?.let { maxOf(it.u, it.created) } ?: Long.MIN_VALUE
+    for (aid in aliasIds) {
+        if (aid == canonId) continue
+        val cand = reviews["$et:$aid"]?.takeIf { it.del == 0 } ?: continue
+        val ts = maxOf(cand.u, cand.created)
+        if (best == null || ts > bestTs) {
+            best = cand
+            bestTs = ts
+        }
+    }
+    return best
+}
+
+private fun findCanonicalNote(
+    notes: Map<String, NoteRecord>,
+    et: String,
+    canonId: String,
+    aliasIds: Collection<String> = emptyList()
+): NoteRecord? {
+    var best = notes["$et:$canonId"]?.takeIf { it.del == 0 && it.text.isNotBlank() }
+    var bestTs = best?.u ?: Long.MIN_VALUE
+    for (aid in aliasIds) {
+        if (aid == canonId) continue
+        val cand = notes["$et:$aid"]?.takeIf { it.del == 0 && it.text.isNotBlank() } ?: continue
+        if (best == null || cand.u > bestTs) {
+            best = cand
+            bestTs = cand.u
+        }
+    }
+    return best
+}
 
 private data class LibraryRowItem(
     val id: String,
@@ -117,18 +160,23 @@ fun LibraryScreen(
     vm: SolcoViewModel,
     onNavigate: (String) -> Unit
 ) {
-    var period by remember(kind) { mutableStateOf("all") }
-    var sortBy by remember(kind) { mutableStateOf("plays") }
-    var albumFilter by remember(kind) { mutableStateOf("all") } // "all", "no_album", "in_album"
-    var minMinutes by remember(kind) { mutableStateOf(0) } // 0 = no lower bound
-    var maxMinutes by remember(kind) { mutableStateOf<Int?>(null) } // null = no upper bound
+    var period by rememberSaveable(kind) { mutableStateOf("all") }
+    var sortBy by rememberSaveable(kind) { mutableStateOf("plays") }
+    var albumFilter by rememberSaveable(kind) { mutableStateOf("all") } // "all", "no_album", "in_album"
+    var minMinutes by rememberSaveable(kind) { mutableStateOf(0) } // 0 = no lower bound
+    var maxMinutes by rememberSaveable(kind) { mutableStateOf<Int?>(null) } // null = no upper bound
     var showCustomMinDialog by remember(kind) { mutableStateOf(false) }
-    var query by remember(kind) { mutableStateOf("") }
+    var query by rememberSaveable(kind) { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    // ALWAYS scroll back to #1 when switching tab, period, sort, album filter, minutes filter, or search query!
+    // Scroll back to #1 only when filters/sort/query actually change (preserve scroll position on Back!)
+    var prevScrollKey by remember { mutableStateOf<List<Any?>?>(null) }
     LaunchedEffect(kind, period, sortBy, albumFilter, minMinutes, maxMinutes, query) {
-        listState.scrollToItem(0)
+        val key = listOf<Any?>(kind, period, sortBy, albumFilter, minMinutes, maxMinutes, query)
+        if (prevScrollKey != null && prevScrollKey != key) {
+            listState.scrollToItem(0)
+        }
+        prevScrollKey = key
     }
 
     val stats = remember(state.model, period) { vm.statsForPeriod(period) }
@@ -160,16 +208,13 @@ fun LibraryScreen(
             return true
         }
 
-        fun findReview(et: String, eid: String): ReviewRecord? =
-            state.reviews["$et:$eid"]?.takeIf { it.del == 0 }
-
         val list: List<LibraryRowItem> = when (kind) {
             "artist" -> stats.artist.entries.mapNotNull { (aid, st) ->
                 if (!passesTimeFilter(st.ms)) return@mapNotNull null
                 val art = model.artists[aid] ?: return@mapNotNull null
                 if (art.name.isBlank() || art.name == "?" || art.name == "…") return@mapNotNull null
                 if (qNorm.isNotEmpty() && !TextNormalizer.norm(art.name).contains(qNorm)) return@mapNotNull null
-                val rev = findReview("artist", aid)
+                val rev = findCanonicalReview(state.reviews, "artist", aid, art.aliases)
                 val (ds, dm) = rev?.let { RatingEngine.displayScore(it, showCalc) } ?: (null to null)
                 LibraryRowItem(
                     id = aid,
@@ -195,7 +240,7 @@ fun LibraryScreen(
                     !TextNormalizer.norm(al.name).contains(qNorm) &&
                     !TextNormalizer.norm(artistLabel).contains(qNorm)
                 ) return@mapNotNull null
-                val rev = findReview("album", alId)
+                val rev = findCanonicalReview(state.reviews, "album", alId, al.editions)
                 val (ds, dm) = rev?.let { RatingEngine.displayScore(it, showCalc) } ?: (null to null)
                 val badgeParts = listOfNotNull(
                     if (st.ms > 0L) formatDurationShort(st.ms) else null,
@@ -227,7 +272,7 @@ fun LibraryScreen(
                     !TextNormalizer.norm(s.title).contains(qNorm) &&
                     !TextNormalizer.norm(artistLabel).contains(qNorm)
                 ) return@mapNotNull null
-                val rev = findReview("track", sid)
+                val rev = findCanonicalReview(state.reviews, "track", sid, s.versions)
                 val (ds, dm) = rev?.let { RatingEngine.displayScore(it, showCalc) } ?: (null to null)
                 val tag = if (s.inAlbum) "In album" else "Fuori album"
                 val totalTimePart = if (st.ms > 0L) " · ${formatDurationShort(st.ms)}" else ""
@@ -262,8 +307,12 @@ fun LibraryScreen(
     val maxMsVal = remember(rows) { (rows.maxOfOrNull { it.ms } ?: 1L).coerceAtLeast(1L) }
     val hasMinFilter = minMinutes > 0 || maxMinutes != null
     val hasAnyFilter = hasMinFilter || query.isNotBlank() || (kind == "track" && albumFilter != "all")
-    val headerPlays = remember(rows, stats, hasAnyFilter) { if (hasAnyFilter) rows.sumOf { it.plays } else stats.totalPlays }
-    val headerMs = remember(rows, stats, hasAnyFilter) { if (hasAnyFilter) rows.sumOf { it.ms } else stats.totalMs }
+    val headerPlays = remember(rows, stats, hasAnyFilter, kind) {
+        if (hasAnyFilter || kind == "album") rows.sumOf { it.plays } else stats.totalPlays
+    }
+    val headerMs = remember(rows, stats, hasAnyFilter, kind) {
+        if (hasAnyFilter || kind == "album") rows.sumOf { it.ms } else stats.totalMs
+    }
     // Show Top-3 podium ONLY when unfiltered (so when filtering by minutes or searching, ALL results including #1-#3 appear cleanly in the filtered list!)
     val showArtistPodium = kind == "artist" && (sortBy == "plays" || sortBy == "time") && !hasAnyFilter && rows.size >= 3
     val listRows = if (showArtistPodium) rows.drop(3) else rows
@@ -817,8 +866,12 @@ fun ArtistDetailScreen(
     val canonId = state.model.artistCanon[artistId] ?: artistId
     val artist = state.model.artists[canonId]
     val stat = state.statsAll.artist[canonId]
-    val review = state.reviews["artist:$canonId"]?.takeIf { it.del == 0 }
-    val note = state.notes["artist:$canonId"]?.takeIf { it.del == 0 }?.text.orEmpty()
+    val review = remember(state.reviews, canonId, artist) {
+        findCanonicalReview(state.reviews, "artist", canonId, artist?.aliases.orEmpty())
+    }
+    val note = remember(state.notes, canonId, artist) {
+        findCanonicalNote(state.notes, "artist", canonId, artist?.aliases.orEmpty())?.text.orEmpty()
+    }
     var showReviewSheet by remember { mutableStateOf(false) }
     var noteDraft by remember(note) { mutableStateOf(note) }
     var editingNote by remember { mutableStateOf(false) }
@@ -841,7 +894,9 @@ fun ArtistDetailScreen(
     }
 
     if (artist == null) {
-        EmptyPlaceholder(Icons.Rounded.Person, "Artista non trovato", "Potrebbe essere stato unificato o rimosso.", "Torna indietro", onBack)
+        Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+            EmptyPlaceholder(Icons.Rounded.Person, "Artista non trovato", "Potrebbe essere stato unificato o rimosso.", "Torna indietro", onBack)
+        }
         return
     }
 
@@ -946,9 +1001,9 @@ fun ArtistDetailScreen(
 
         if (artistAlbums.isNotEmpty()) {
             item { Text("Album (${artistAlbums.size})", style = MaterialTheme.typography.titleLarge) }
-            itemsIndexed(artistAlbums, key = { _, a -> a.id }) { _, al ->
+            itemsIndexed(artistAlbums, key = { _, a -> "al:${a.id}" }) { _, al ->
                 val aSt = state.statsAll.album[al.id]
-                val aRev = state.reviews["album:${al.id}"]?.takeIf { it.del == 0 }
+                val aRev = findCanonicalReview(state.reviews, "album", al.id, al.editions)
                 val (ds, dm) = aRev?.let { RatingEngine.displayScore(it, state.showCalculatedAlbumScore) } ?: (null to null)
                 GlassCard(onClick = { onNavigate("album/${al.id}") }, contentPadding = PaddingValues(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -968,7 +1023,7 @@ fun ArtistDetailScreen(
 
         if (artistSongs.isNotEmpty()) {
             item { Text("Brani più ascoltati (${artistSongs.size})", style = MaterialTheme.typography.titleLarge) }
-            itemsIndexed(artistSongs.take(40), key = { _, s -> s.id }) { idx, s ->
+            itemsIndexed(artistSongs.take(40), key = { _, s -> "sg:${s.id}" }) { idx, s ->
                 val sSt = state.statsAll.song[s.id]
                 GlassCard(onClick = { onNavigate("track/${s.id}") }, contentPadding = PaddingValues(11.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1011,8 +1066,21 @@ fun AlbumDetailScreen(
     val canonId = state.model.albumCanon[albumId] ?: albumId
     val album = state.model.albums[canonId]
     val stat = state.statsAll.album[canonId]
-    val review = state.reviews["album:$canonId"]?.takeIf { it.del == 0 }
-    val trackReviewMap = remember(review) { RatingEngine.parseTrackReviews(review?.tracksJson) }
+    val review = remember(state.reviews, canonId, album) {
+        findCanonicalReview(state.reviews, "album", canonId, album?.editions.orEmpty())
+    }
+    val trackReviewMap = remember(review, state.model.songOf) {
+        val raw = RatingEngine.parseTrackReviews(review?.tracksJson)
+        val canonicalized = LinkedHashMap<String, app.solco.music.data.model.TrackReviewEntry>(raw.size)
+        for ((k, v) in raw) {
+            val sid = state.model.songOf[k] ?: k
+            val prev = canonicalized[sid]
+            if (prev == null || (prev.mood == null && v.mood != null) || (prev.text.isNullOrBlank() && !v.text.isNullOrBlank())) {
+                canonicalized[sid] = v
+            }
+        }
+        canonicalized
+    }
     val calcScore = remember(trackReviewMap) { RatingEngine.computeFromTracks(trackReviewMap) }
 
     var showReviewSheet by remember { mutableStateOf(false) }
@@ -1024,7 +1092,9 @@ fun AlbumDetailScreen(
     }
 
     if (album == null) {
-        EmptyPlaceholder(Icons.Rounded.Album, "Album non trovato", "Impossibile trovare questo album.", "Indietro", onBack)
+        Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+            EmptyPlaceholder(Icons.Rounded.Album, "Album non trovato", "Impossibile trovare questo album.", "Indietro", onBack)
+        }
         return
     }
 
@@ -1058,7 +1128,7 @@ fun AlbumDetailScreen(
                 if (tracks.isNotEmpty()) {
                     IconButton(onClick = { showBatchManualSheet = true }) {
                         Icon(
-                            Icons.Rounded.PlaylistAdd,
+                            Icons.AutoMirrored.Rounded.PlaylistAdd,
                             contentDescription = "Segna ascolti manuali",
                             tint = SolcoColors.TextSecondary
                         )
@@ -1075,7 +1145,10 @@ fun AlbumDetailScreen(
             ) {
                 CoverArt(url = album.img, name = album.name, size = 164.dp, glow = true)
                 Text(album.name, style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     album.artists.forEach { (aid, aname) ->
                         Text(
                             text = aname,
@@ -1137,7 +1210,10 @@ fun AlbumDetailScreen(
 
         if (discs.size > 1) {
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     discs.forEach { d ->
                         val active = d !in offDiscs
                         FilterChip(
@@ -1371,7 +1447,7 @@ fun AlbumDetailScreen(
         ReviewEditorSheet(
             title = album.name,
             entityType = "album",
-            existing = review,
+            existing = review?.copy(tracksJson = RatingEngine.encodeTrackReviews(trackReviewMap)),
             albumTracks = tracks.mapIndexed { i, (sid, tr, _) ->
                 AlbumTrackForReview(sid, if (tr.num > 0) tr.num else i + 1, tr.name)
             },
@@ -1398,13 +1474,17 @@ fun TrackDetailScreen(
     val canonSongId = state.model.songOf[songId] ?: songId
     val song = state.model.songs[canonSongId]
     val stat = state.statsAll.song[canonSongId]
-    val review = state.reviews["track:$canonSongId"]?.takeIf { it.del == 0 }
+    val review = remember(state.reviews, canonSongId, song) {
+        findCanonicalReview(state.reviews, "track", canonSongId, song?.versions.orEmpty())
+    }
     var showReviewSheet by remember { mutableStateOf(false) }
     var showEditLocalSheet by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
 
     if (song == null) {
-        EmptyPlaceholder(Icons.Rounded.MusicNote, "Brano non trovato", "Questo brano non è più presente.", "Indietro", onBack)
+        Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+            EmptyPlaceholder(Icons.Rounded.MusicNote, "Brano non trovato", "Questo brano non è più presente.", "Indietro", onBack)
+        }
         return
     }
 
@@ -1431,7 +1511,7 @@ fun TrackDetailScreen(
                 }
                 IconButton(onClick = { showManualDialog = true }) {
                     Icon(
-                        Icons.Rounded.PlaylistAdd,
+                        Icons.AutoMirrored.Rounded.PlaylistAdd,
                         contentDescription = "Ascolti manuali",
                         tint = SolcoColors.TextSecondary
                     )
@@ -1611,7 +1691,10 @@ fun TrackDetailScreen(
             containerColor = SolcoColors.BgSurface
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .imePadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("Modifica brano locale", style = MaterialTheme.typography.titleLarge)

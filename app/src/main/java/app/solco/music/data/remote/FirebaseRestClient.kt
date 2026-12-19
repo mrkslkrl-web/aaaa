@@ -3,6 +3,8 @@ package app.solco.music.data.remote
 import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -15,8 +17,6 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -28,6 +28,7 @@ import java.net.URLEncoder
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 data class AuthSession(
     val uid: String,
@@ -58,15 +59,22 @@ class FirebaseRestClient(
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
-        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .build()
+        private val sharedHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(45, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .build()
+        }
+
+        fun defaultHttpClient(): OkHttpClient = sharedHttpClient
     }
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+
+    private val tokenMutex = Mutex()
+    private val authEpoch = AtomicLong(0L)
 
     @Volatile
     private var cachedSession: AuthSession? = loadSession()
@@ -94,6 +102,7 @@ class FirebaseRestClient(
     }
 
     fun signOut() {
+        authEpoch.incrementAndGet()
         cachedSession = null
         prefs.edit().clear().apply()
     }
@@ -108,16 +117,25 @@ class FirebaseRestClient(
             .url("$AUTH_BASE/accounts:signInWithPassword?key=$API_KEY")
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
-        val res = http.newCall(req).execute()
-        val text = res.body?.string().orEmpty()
-        if (!res.isSuccessful) throw FirebaseAuthException(mapAuthError(text))
-        val obj = json.parseToJsonElement(text).jsonObject
+        val (ok, text) = http.newCall(req).execute().use { res ->
+            res.isSuccessful to (res.body?.string().orEmpty())
+        }
+        if (!ok) throw FirebaseAuthException(mapAuthError(text))
+        val obj = json.parseToJsonElement(text) as? JsonObject
+            ?: throw FirebaseAuthException("Risposta non valida dal server")
         val expSec = obj["expiresIn"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 3600L
+        val uid = obj["localId"]?.jsonPrimitive?.contentOrNull
+            ?: throw FirebaseAuthException("Risposta autenticazione incompleta")
+        val idToken = obj["idToken"]?.jsonPrimitive?.contentOrNull
+            ?: throw FirebaseAuthException("Risposta autenticazione incompleta")
+        val refreshToken = obj["refreshToken"]?.jsonPrimitive?.contentOrNull
+            ?: throw FirebaseAuthException("Risposta autenticazione incompleta")
+        authEpoch.incrementAndGet()
         AuthSession(
-            uid = obj["localId"]!!.jsonPrimitive.content,
+            uid = uid,
             email = obj["email"]?.jsonPrimitive?.contentOrNull ?: email.trim(),
-            idToken = obj["idToken"]!!.jsonPrimitive.content,
-            refreshToken = obj["refreshToken"]!!.jsonPrimitive.content,
+            idToken = idToken,
+            refreshToken = refreshToken,
             expiresAtMs = System.currentTimeMillis() + expSec * 1000L
         ).also(::saveSession)
     }
@@ -132,16 +150,25 @@ class FirebaseRestClient(
             .url("$AUTH_BASE/accounts:signUp?key=$API_KEY")
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
-        val res = http.newCall(req).execute()
-        val text = res.body?.string().orEmpty()
-        if (!res.isSuccessful) throw FirebaseAuthException(mapAuthError(text))
-        val obj = json.parseToJsonElement(text).jsonObject
+        val (ok, text) = http.newCall(req).execute().use { res ->
+            res.isSuccessful to (res.body?.string().orEmpty())
+        }
+        if (!ok) throw FirebaseAuthException(mapAuthError(text))
+        val obj = json.parseToJsonElement(text) as? JsonObject
+            ?: throw FirebaseAuthException("Risposta non valida dal server")
         val expSec = obj["expiresIn"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 3600L
+        val uid = obj["localId"]?.jsonPrimitive?.contentOrNull
+            ?: throw FirebaseAuthException("Risposta registrazione incompleta")
+        val idToken = obj["idToken"]?.jsonPrimitive?.contentOrNull
+            ?: throw FirebaseAuthException("Risposta registrazione incompleta")
+        val refreshToken = obj["refreshToken"]?.jsonPrimitive?.contentOrNull
+            ?: throw FirebaseAuthException("Risposta registrazione incompleta")
+        authEpoch.incrementAndGet()
         AuthSession(
-            uid = obj["localId"]!!.jsonPrimitive.content,
+            uid = uid,
             email = obj["email"]?.jsonPrimitive?.contentOrNull ?: email.trim(),
-            idToken = obj["idToken"]!!.jsonPrimitive.content,
-            refreshToken = obj["refreshToken"]!!.jsonPrimitive.content,
+            idToken = idToken,
+            refreshToken = refreshToken,
             expiresAtMs = System.currentTimeMillis() + expSec * 1000L
         ).also(::saveSession)
     }
@@ -155,14 +182,16 @@ class FirebaseRestClient(
             .url("$AUTH_BASE/accounts:sendOobCode?key=$API_KEY")
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
-        val res = http.newCall(req).execute()
-        val text = res.body?.string().orEmpty()
-        if (!res.isSuccessful) throw FirebaseAuthException(mapAuthError(text))
+        val (ok, text) = http.newCall(req).execute().use { res ->
+            res.isSuccessful to (res.body?.string().orEmpty())
+        }
+        if (!ok) throw FirebaseAuthException(mapAuthError(text))
     }
 
-    suspend fun ensureFreshToken(): AuthSession = withContext(Dispatchers.IO) {
+    suspend fun ensureFreshToken(forceRefresh: Boolean = false): AuthSession = tokenMutex.withLock {
+        val startEpoch = authEpoch.get()
         val cur = cachedSession ?: throw FirebaseAuthException("Non sei collegato")
-        if (cur.expiresAtMs > System.currentTimeMillis() + 60_000L) return@withContext cur
+        if (!forceRefresh && cur.expiresAtMs > System.currentTimeMillis() + 60_000L) return@withLock cur
         val body = buildJsonObject {
             put("grant_type", "refresh_token")
             put("refresh_token", cur.refreshToken)
@@ -171,18 +200,53 @@ class FirebaseRestClient(
             .url(TOKEN_URL)
             .post(body.toRequestBody(JSON_MEDIA))
             .build()
-        val res = http.newCall(req).execute()
-        val text = res.body?.string().orEmpty()
-        if (!res.isSuccessful) throw FirebaseAuthException("Sessione scaduta: accedi di nuovo")
-        val obj = json.parseToJsonElement(text).jsonObject
+        val (ok, text) = withContext(Dispatchers.IO) {
+            http.newCall(req).execute().use { res ->
+                res.isSuccessful to (res.body?.string().orEmpty())
+            }
+        }
+        if (authEpoch.get() != startEpoch || cachedSession == null) {
+            throw FirebaseAuthException("Sessione terminata")
+        }
+        if (!ok) throw FirebaseAuthException("Sessione scaduta: accedi di nuovo")
+        val obj = json.parseToJsonElement(text) as? JsonObject
+            ?: throw FirebaseAuthException("Sessione scaduta: accedi di nuovo")
         val expSec = obj["expires_in"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 3600L
+        val newIdToken = obj["id_token"]?.jsonPrimitive?.contentOrNull
+            ?: throw FirebaseAuthException("Sessione scaduta: accedi di nuovo")
         val updated = cur.copy(
-            idToken = obj["id_token"]!!.jsonPrimitive.content,
+            idToken = newIdToken,
             refreshToken = obj["refresh_token"]?.jsonPrimitive?.contentOrNull ?: cur.refreshToken,
             expiresAtMs = System.currentTimeMillis() + expSec * 1000L
         )
+        if (authEpoch.get() != startEpoch || cachedSession == null) {
+            throw FirebaseAuthException("Sessione terminata")
+        }
         saveSession(updated)
         updated
+    }
+
+    /**
+     * Executes an authenticated Firestore HTTP request, retrying once with a freshly refreshed token on HTTP 401.
+     */
+    private suspend fun executeAuthenticated(
+        buildReq: (AuthSession) -> Request
+    ): Triple<Boolean, Int, String> {
+        var session = ensureFreshToken()
+        var resTriple = withContext(Dispatchers.IO) {
+            http.newCall(buildReq(session)).execute().use { res ->
+                Triple(res.isSuccessful, res.code, res.body?.string().orEmpty())
+            }
+        }
+        if (resTriple.second == 401) {
+            session = ensureFreshToken(forceRefresh = true)
+            resTriple = withContext(Dispatchers.IO) {
+                http.newCall(buildReq(session)).execute().use { res ->
+                    Triple(res.isSuccessful, res.code, res.body?.string().orEmpty())
+                }
+            }
+        }
+        return resTriple
     }
 
     /**
@@ -193,43 +257,43 @@ class FirebaseRestClient(
         collection: String,
         sinceMs: Long
     ): List<Map<String, Any?>> = withContext(Dispatchers.IO) {
-        val session = ensureFreshToken()
         if (sinceMs <= 0L) {
-            fetchAllDocumentsPaginated(session, collection)
+            fetchAllDocumentsPaginated(collection)
         } else {
-            fetchStructuredQuerySince(session, collection, sinceMs)
+            fetchStructuredQuerySince(collection, sinceMs)
         }
     }
 
-    private fun fetchAllDocumentsPaginated(
-        session: AuthSession,
+    private suspend fun fetchAllDocumentsPaginated(
         collection: String
     ): List<Map<String, Any?>> {
         val results = mutableListOf<Map<String, Any?>>()
         var pageToken: String? = null
         while (true) {
-            val url = buildString {
-                append("$FIRESTORE_BASE/users/${session.uid}/$collection?pageSize=300")
-                if (!pageToken.isNullOrBlank()) {
-                    append("&pageToken=")
-                    append(URLEncoder.encode(pageToken, "UTF-8"))
+            val curPageToken = pageToken
+            val (ok, code, text) = executeAuthenticated { session ->
+                val url = buildString {
+                    append("$FIRESTORE_BASE/users/${session.uid}/$collection?pageSize=300")
+                    if (!curPageToken.isNullOrBlank()) {
+                        append("&pageToken=")
+                        append(URLEncoder.encode(curPageToken, "UTF-8"))
+                    }
                 }
+                Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer ${session.idToken}")
+                    .get()
+                    .build()
             }
-            val req = Request.Builder()
-                .url(url)
-                .header("Authorization", "Bearer ${session.idToken}")
-                .get()
-                .build()
-            val res = http.newCall(req).execute()
-            val text = res.body?.string().orEmpty()
-            if (!res.isSuccessful) {
-                if (res.code == 404) break
-                throw IllegalStateException("Firestore ($collection): HTTP ${res.code}")
+            if (!ok) {
+                if (code == 404) break
+                throw IllegalStateException("Firestore ($collection): HTTP $code")
             }
-            val root = json.parseToJsonElement(text).jsonObject
-            val docs = root["documents"]?.jsonArray ?: break
+            val root = json.parseToJsonElement(text) as? JsonObject ?: break
+            val docs = root["documents"] as? JsonArray ?: break
             for (docEl in docs) {
-                parseFirestoreDocument(docEl.jsonObject)?.let { results.add(it) }
+                val docObj = docEl as? JsonObject ?: continue
+                parseFirestoreDocument(docObj)?.let { results.add(it) }
             }
             pageToken = root["nextPageToken"]?.jsonPrimitive?.contentOrNull
             if (pageToken.isNullOrBlank()) break
@@ -237,15 +301,18 @@ class FirebaseRestClient(
         return results
     }
 
-    private fun fetchStructuredQuerySince(
-        session: AuthSession,
+    private suspend fun fetchStructuredQuerySince(
         collection: String,
         sinceMs: Long
     ): List<Map<String, Any?>> {
         val results = mutableListOf<Map<String, Any?>>()
-        var cursorMs = sinceMs
+        val startIso = DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(sinceMs))
+        var afterTsIso: String? = null
+        var afterDocName: String? = null
+
         while (true) {
-            val tsIso = DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(cursorMs))
+            val curAfterTs = afterTsIso
+            val curAfterDoc = afterDocName
             val queryBody = buildJsonObject {
                 put("structuredQuery", buildJsonObject {
                     put("from", buildJsonArray {
@@ -255,7 +322,7 @@ class FirebaseRestClient(
                         put("fieldFilter", buildJsonObject {
                             put("field", buildJsonObject { put("fieldPath", "u") })
                             put("op", "GREATER_THAN")
-                            put("value", buildJsonObject { put("timestampValue", tsIso) })
+                            put("value", buildJsonObject { put("timestampValue", startIso) })
                         })
                     })
                     put("orderBy", buildJsonArray {
@@ -263,50 +330,74 @@ class FirebaseRestClient(
                             put("field", buildJsonObject { put("fieldPath", "u") })
                             put("direction", "ASCENDING")
                         })
+                        add(buildJsonObject {
+                            put("field", buildJsonObject { put("fieldPath", "__name__") })
+                            put("direction", "ASCENDING")
+                        })
                     })
+                    if (curAfterTs != null && curAfterDoc != null) {
+                        put("startAt", buildJsonObject {
+                            put("before", false)
+                            put("values", buildJsonArray {
+                                add(buildJsonObject { put("timestampValue", curAfterTs) })
+                                add(buildJsonObject { put("referenceValue", curAfterDoc) })
+                            })
+                        })
+                    }
                     put("limit", 500)
                 })
             }.toString()
 
-            val req = Request.Builder()
-                .url("$FIRESTORE_BASE/users/${session.uid}:runQuery")
-                .header("Authorization", "Bearer ${session.idToken}")
-                .post(queryBody.toRequestBody(JSON_MEDIA))
-                .build()
-            val res = http.newCall(req).execute()
-            val text = res.body?.string().orEmpty()
-            if (!res.isSuccessful) {
-                throw IllegalStateException("Firestore query ($collection): HTTP ${res.code}")
+            val (ok, code, text) = executeAuthenticated { session ->
+                Request.Builder()
+                    .url("$FIRESTORE_BASE/users/${session.uid}:runQuery")
+                    .header("Authorization", "Bearer ${session.idToken}")
+                    .post(queryBody.toRequestBody(JSON_MEDIA))
+                    .build()
             }
-            val arr = json.parseToJsonElement(text).jsonArray
+            if (!ok) {
+                throw IllegalStateException("Firestore query ($collection): HTTP $code")
+            }
+            val arr = json.parseToJsonElement(text) as? JsonArray ?: break
             var batchCount = 0
-            var maxU = cursorMs
+            var lastRawTs: String? = null
+            var lastFullName: String? = null
             for (el in arr) {
-                val docObj = el.jsonObject["document"]?.jsonObject ?: continue
+                val docObj = (el as? JsonObject)?.get("document") as? JsonObject ?: continue
                 val map = parseFirestoreDocument(docObj) ?: continue
                 results.add(map)
                 batchCount++
-                val u = (map["u"] as? Long) ?: 0L
-                if (u > maxU) maxU = u
+                lastFullName = docObj["name"]?.jsonPrimitive?.contentOrNull
+                lastRawTs = (docObj["fields"] as? JsonObject)
+                    ?.get("u")?.let { it as? JsonObject }
+                    ?.get("timestampValue")?.jsonPrimitive?.contentOrNull
             }
-            if (batchCount < 500 || maxU <= cursorMs) break
-            cursorMs = maxU
+            if (batchCount < 500 || lastRawTs == null || lastFullName == null) break
+            if (lastRawTs == afterTsIso && lastFullName == afterDocName) break
+            afterTsIso = lastRawTs
+            afterDocName = lastFullName
         }
         return results
     }
 
+    private fun validateDocId(docId: String): String {
+        val clean = docId.trim()
+        require(clean.isNotEmpty() && !clean.contains('/')) {
+            "Firestore docId non valido: $docId"
+        }
+        return clean
+    }
+
     /**
      * Writes a document to users/{uid}/{collection}/{docId} with server timestamp on `u`.
+     * Uses raw docId in the JSON resource name (Firestore :commit expects unencoded segment IDs).
      */
     suspend fun setDocument(
         collection: String,
         docId: String,
         fields: Map<String, Any?>
     ) = withContext(Dispatchers.IO) {
-        val session = ensureFreshToken()
-        val encodedId = URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
-        val docPath = "projects/$PROJECT_ID/databases/(default)/documents/users/${session.uid}/$collection/$encodedId"
-
+        val safeDocId = validateDocId(docId)
         val fsFields = buildJsonObject {
             for ((k, v) in fields) {
                 if (k == "u") continue
@@ -314,32 +405,32 @@ class FirebaseRestClient(
             }
         }
 
-        val commitBody = buildJsonObject {
-            put("writes", buildJsonArray {
-                add(buildJsonObject {
-                    put("update", buildJsonObject {
-                        put("name", docPath)
-                        put("fields", fsFields)
-                    })
-                    put("updateTransforms", buildJsonArray {
-                        add(buildJsonObject {
-                            put("fieldPath", "u")
-                            put("setToServerValue", "REQUEST_TIME")
+        val (ok, code, text) = executeAuthenticated { session ->
+            val docPath = "projects/$PROJECT_ID/databases/(default)/documents/users/${session.uid}/$collection/$safeDocId"
+            val commitBody = buildJsonObject {
+                put("writes", buildJsonArray {
+                    add(buildJsonObject {
+                        put("update", buildJsonObject {
+                            put("name", docPath)
+                            put("fields", fsFields)
+                        })
+                        put("updateTransforms", buildJsonArray {
+                            add(buildJsonObject {
+                                put("fieldPath", "u")
+                                put("setToServerValue", "REQUEST_TIME")
+                            })
                         })
                     })
                 })
-            })
-        }.toString()
-
-        val req = Request.Builder()
-            .url("https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents:commit")
-            .header("Authorization", "Bearer ${session.idToken}")
-            .post(commitBody.toRequestBody(JSON_MEDIA))
-            .build()
-        val res = http.newCall(req).execute()
-        val text = res.body?.string().orEmpty()
-        if (!res.isSuccessful) {
-            throw IllegalStateException("Firestore write ($collection/$docId): HTTP ${res.code} $text")
+            }.toString()
+            Request.Builder()
+                .url("https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents:commit")
+                .header("Authorization", "Bearer ${session.idToken}")
+                .post(commitBody.toRequestBody(JSON_MEDIA))
+                .build()
+        }
+        if (!ok) {
+            throw IllegalStateException("Firestore write ($collection/$safeDocId): HTTP $code $text")
         }
     }
 
@@ -348,44 +439,46 @@ class FirebaseRestClient(
         docs: List<Pair<String, Map<String, Any?>>>
     ) = withContext(Dispatchers.IO) {
         if (docs.isEmpty()) return@withContext
-        val session = ensureFreshToken()
-        for (chunk in docs.chunked(200)) {
-            val commitBody = buildJsonObject {
-                put("writes", buildJsonArray {
-                    for ((docId, fields) in chunk) {
-                        val encodedId = URLEncoder.encode(docId, "UTF-8").replace("+", "%20")
-                        val docPath =
-                            "projects/$PROJECT_ID/databases/(default)/documents/users/${session.uid}/$collection/$encodedId"
-                        add(buildJsonObject {
-                            put("update", buildJsonObject {
-                                put("name", docPath)
-                                put("fields", buildJsonObject {
-                                    for ((k, v) in fields) {
-                                        if (k == "u") continue
-                                        put(k, toFirestoreValue(v))
-                                    }
+        // Deduplicate by docId (keeping the latest payload) so Firestore :commit never fails HTTP 400
+        val deduped = LinkedHashMap<String, Map<String, Any?>>(docs.size)
+        for ((docId, fields) in docs) {
+            deduped[validateDocId(docId)] = fields
+        }
+        for (chunk in deduped.entries.toList().chunked(200)) {
+            val (ok, code, text) = executeAuthenticated { session ->
+                val commitBody = buildJsonObject {
+                    put("writes", buildJsonArray {
+                        for ((safeDocId, fields) in chunk) {
+                            val docPath =
+                                "projects/$PROJECT_ID/databases/(default)/documents/users/${session.uid}/$collection/$safeDocId"
+                            add(buildJsonObject {
+                                put("update", buildJsonObject {
+                                    put("name", docPath)
+                                    put("fields", buildJsonObject {
+                                        for ((k, v) in fields) {
+                                            if (k == "u") continue
+                                            put(k, toFirestoreValue(v))
+                                        }
+                                    })
+                                })
+                                put("updateTransforms", buildJsonArray {
+                                    add(buildJsonObject {
+                                        put("fieldPath", "u")
+                                        put("setToServerValue", "REQUEST_TIME")
+                                    })
                                 })
                             })
-                            put("updateTransforms", buildJsonArray {
-                                add(buildJsonObject {
-                                    put("fieldPath", "u")
-                                    put("setToServerValue", "REQUEST_TIME")
-                                })
-                            })
-                        })
-                    }
-                })
-            }.toString()
-
-            val req = Request.Builder()
-                .url("https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents:commit")
-                .header("Authorization", "Bearer ${session.idToken}")
-                .post(commitBody.toRequestBody(JSON_MEDIA))
-                .build()
-            val res = http.newCall(req).execute()
-            val text = res.body?.string().orEmpty()
-            if (!res.isSuccessful) {
-                throw IllegalStateException("Firestore batch ($collection): HTTP ${res.code} $text")
+                        }
+                    })
+                }.toString()
+                Request.Builder()
+                    .url("https://firestore.googleapis.com/v1/projects/$PROJECT_ID/databases/(default)/documents:commit")
+                    .header("Authorization", "Bearer ${session.idToken}")
+                    .post(commitBody.toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+            if (!ok) {
+                throw IllegalStateException("Firestore batch ($collection): HTTP $code $text")
             }
         }
     }
@@ -393,10 +486,11 @@ class FirebaseRestClient(
     private fun parseFirestoreDocument(docObj: JsonObject): Map<String, Any?>? {
         val name = docObj["name"]?.jsonPrimitive?.contentOrNull ?: return null
         val docId = name.substringAfterLast("/")
-        val fieldsObj = docObj["fields"]?.jsonObject ?: return null
+        val fieldsObj = docObj["fields"] as? JsonObject ?: return null
         val out = mutableMapOf<String, Any?>("_docId" to docId)
         for ((k, v) in fieldsObj) {
-            out[k] = fromFirestoreValue(v.jsonObject)
+            val vObj = v as? JsonObject ?: continue
+            out[k] = fromFirestoreValue(vObj)
         }
         return out
     }
@@ -408,15 +502,25 @@ class FirebaseRestClient(
         obj["doubleValue"]?.jsonPrimitive?.doubleOrNull?.let { return it }
         obj["booleanValue"]?.jsonPrimitive?.booleanOrNull?.let { return it }
         obj["timestampValue"]?.jsonPrimitive?.contentOrNull?.let { iso ->
-            return runCatching { Instant.parse(iso).toEpochMilli() }.getOrDefault(0L)
+            return runCatching {
+                val inst = Instant.parse(iso)
+                val ms = inst.toEpochMilli()
+                // Advance 1ms if sub-millisecond nanos exist so next sync's GREATER_THAN(ms) won't re-fetch this doc
+                if (inst.nano % 1_000_000 != 0) ms + 1L else ms
+            }.getOrDefault(0L)
         }
-        obj["arrayValue"]?.jsonObject?.let { arr ->
-            val values = arr["values"]?.jsonArray ?: return emptyList<Any?>()
-            return values.map { fromFirestoreValue(it.jsonObject) }
+        (obj["arrayValue"] as? JsonObject)?.let { arr ->
+            val values = arr["values"] as? JsonArray ?: return emptyList<Any?>()
+            return values.mapNotNull { (it as? JsonObject)?.let(::fromFirestoreValue) }
         }
-        obj["mapValue"]?.jsonObject?.let { map ->
-            val fields = map["fields"]?.jsonObject ?: return emptyMap<String, Any?>()
-            return fields.mapValues { (_, v) -> fromFirestoreValue(v.jsonObject) }
+        (obj["mapValue"] as? JsonObject)?.let { map ->
+            val fields = map["fields"] as? JsonObject ?: return emptyMap<String, Any?>()
+            val mapped = LinkedHashMap<String, Any?>(fields.size)
+            for ((k, v) in fields) {
+                val vObj = v as? JsonObject ?: continue
+                mapped[k] = fromFirestoreValue(vObj)
+            }
+            return mapped
         }
         return null
     }
@@ -474,7 +578,9 @@ class FirebaseRestClient(
 
     private fun mapAuthError(raw: String): String {
         val code = runCatching {
-            json.parseToJsonElement(raw).jsonObject["error"]?.jsonObject?.get("message")?.jsonPrimitive?.contentOrNull
+            val root = json.parseToJsonElement(raw) as? JsonObject
+            val err = root?.get("error") as? JsonObject
+            err?.get("message")?.jsonPrimitive?.contentOrNull
         }.getOrNull() ?: raw
         return when {
             code.contains("INVALID_LOGIN_CREDENTIALS") || code.contains("INVALID_PASSWORD") ->

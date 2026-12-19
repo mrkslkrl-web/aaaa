@@ -22,7 +22,7 @@ import kotlinx.coroutines.launch
 
 class SolcoViewModel(app: Application) : AndroidViewModel(app) {
 
-    val repo = SolcoRepository(app.applicationContext)
+    val repo = SolcoRepository.getInstance(app.applicationContext)
     val state: StateFlow<SolcoUiSnapshot> = repo.state
 
     private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -30,7 +30,7 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            repo.boot()
+            runCatching { repo.boot() }
         }
         viewModelScope.launch {
             LocalScrobbleBus.nowPlaying.collect { np ->
@@ -39,7 +39,7 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             LocalScrobbleBus.scrobbles.collect {
-                repo.ingestLocalScrobblesFromDb(runMatcher = true, flushCloud = true)
+                runCatching { repo.ingestLocalScrobblesFromDb(runMatcher = true, flushCloud = true) }
             }
         }
     }
@@ -66,71 +66,82 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun sendPasswordReset(email: String, onResult: (String) -> Unit) {
+    fun sendPasswordReset(email: String, onSuccess: (String) -> Unit, onError: (String) -> Unit) {
         viewModelScope.launch {
             runCatching { repo.sendPasswordReset(email) }
-                .onSuccess { onResult("Email di ripristino inviata!") }
-                .onFailure { onResult(it.message ?: "Errore invio email") }
+                .onSuccess { onSuccess("Email di ripristino inviata!") }
+                .onFailure { onError(it.message ?: "Errore invio email") }
         }
     }
 
     fun signOut() {
         viewModelScope.launch {
-            repo.signOut()
+            runCatching { repo.signOut() }
         }
     }
 
     fun syncNow() {
         viewModelScope.launch {
-            repo.syncAll(runMatcher = true)
-            showToast("Sincronizzazione completata")
+            runCatching { repo.syncAll(runMatcher = true) }
+                .onFailure { showToast(it.message ?: "Errore sincronizzazione") }
+                .onSuccess {
+                    val err = state.value.error
+                    if (!err.isNullOrBlank()) showToast(err)
+                    else showToast("Sincronizzazione completata")
+                }
         }
     }
 
     fun runMatcherNow() {
         viewModelScope.launch {
-            repo.runSmartMatcher(maxItems = 120)
-            showToast("Collegamento automatico completato")
+            runCatching { repo.runSmartMatcher(maxItems = 120, force = true) }
+                .onSuccess { showToast("Collegamento automatico completato") }
+                .onFailure { showToast(it.message ?: "Errore collegamento automatico") }
         }
     }
 
     fun syncRecentAuto() {
         viewModelScope.launch {
-            repo.syncLastFmQuick()
+            runCatching { repo.syncLastFmQuick() }
         }
     }
 
     fun refreshArtistImagesNow() {
         viewModelScope.launch {
             showToast("Aggiorno foto profilo artisti (Spotify + Deezer)…")
-            val (updated, checked) = repo.refreshArtistImages(force = true)
-            if (updated > 0) {
-                showToast("Aggiornate $updated foto profilo su $checked artisti!")
-            } else if (checked > 0) {
-                showToast("Controllati $checked artisti: foto già aggiornate!")
-            } else {
-                showToast("Nessun artista da aggiornare")
-            }
+            runCatching { repo.refreshArtistImages(force = true) }
+                .onSuccess { (updated, checked) ->
+                    if (updated > 0) {
+                        showToast("Aggiornate $updated foto profilo su $checked artisti!")
+                    } else if (checked > 0) {
+                        showToast("Controllati $checked artisti: foto già aggiornate!")
+                    } else {
+                        showToast("Nessun artista da aggiornare")
+                    }
+                }
+                .onFailure { showToast(it.message ?: "Errore aggiornamento foto") }
         }
     }
 
     fun resolveUnknownTracksNow() {
         viewModelScope.launch {
             showToast("Risolvo brani e artisti senza nome…")
-            repo.resolveStubTracksAndArtists()
-            showToast("Catalogo aggiornato!")
+            runCatching { repo.resolveStubTracksAndArtists(force = true) }
+                .onSuccess { showToast("Catalogo aggiornato!") }
+                .onFailure { showToast(it.message ?: "Errore riparazione catalogo") }
         }
     }
 
     fun scanReleases(force: Boolean = true) {
         viewModelScope.launch {
-            repo.scanReleases(force = force)
+            runCatching { repo.scanReleases(force = force) }
+                .onFailure { showToast(it.message ?: "Errore scansione uscite") }
         }
     }
 
     fun setShowCalculatedAlbumScore(show: Boolean) {
         viewModelScope.launch {
-            repo.setShowCalculatedAlbumScore(show)
+            runCatching { repo.setShowCalculatedAlbumScore(show) }
         }
     }
 
@@ -144,81 +155,89 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         tracks: Map<String, TrackReviewEntry>
     ) {
         viewModelScope.launch {
-            repo.saveReview(entityType, entityId, rating, mood, text, day, tracks)
-            showToast("Recensione salvata")
+            runCatching { repo.saveReview(entityType, entityId, rating, mood, text, day, tracks) }
+                .onSuccess { showToast("Recensione salvata") }
+                .onFailure { showToast(it.message ?: "Errore salvataggio recensione") }
         }
     }
 
     fun deleteReview(id: String) {
         viewModelScope.launch {
-            repo.deleteReview(id)
-            showToast("Recensione eliminata")
+            runCatching { repo.deleteReview(id) }
+                .onSuccess { showToast("Recensione eliminata") }
+                .onFailure { showToast(it.message ?: "Errore eliminazione recensione") }
         }
     }
 
     fun saveNote(entityType: String, entityId: String, text: String) {
         viewModelScope.launch {
-            repo.saveNote(entityType, entityId, text)
-            showToast("Nota salvata")
+            runCatching { repo.saveNote(entityType, entityId, text) }
+                .onSuccess { showToast("Nota salvata") }
+                .onFailure { showToast(it.message ?: "Errore salvataggio nota") }
         }
     }
 
     fun toggleDiscOff(albumId: String, discNum: Int) {
         viewModelScope.launch {
-            repo.toggleDiscOff(albumId, discNum)
+            runCatching { repo.toggleDiscOff(albumId, discNum) }
         }
     }
 
     fun ensureAlbumLoaded(albumId: String) {
         viewModelScope.launch {
-            repo.ensureAlbumLoaded(albumId)
+            runCatching { repo.ensureAlbumLoaded(albumId) }
         }
     }
 
-    fun openReleaseAlbum(item: ReleaseItem, onOpenAlbumId: (String) -> Unit) {
+    fun openReleaseAlbum(item: ReleaseItem, onOpenAlbumId: (String) -> Unit, onFinished: () -> Unit = {}) {
         viewModelScope.launch {
-            val id = repo.openOrCreateReleaseAlbum(item)
-            if (id != null) onOpenAlbumId(id)
-            else showToast("Impossibile aprire questo album: prova dal link esterno")
+            try {
+                val id = runCatching { repo.openOrCreateReleaseAlbum(item) }.getOrNull()
+                if (id != null) onOpenAlbumId(id)
+                else showToast("Impossibile aprire questo album: prova dal link esterno")
+            } finally {
+                onFinished()
+            }
         }
     }
 
     fun toggleSavedRelease(item: ReleaseItem) {
         viewModelScope.launch {
-            repo.toggleSavedRelease(item)
+            runCatching { repo.toggleSavedRelease(item) }
         }
     }
 
     fun setTopTier(kind: String, entityId: String, tier: Int?) {
         viewModelScope.launch {
-            repo.setTopTier(kind, entityId, tier)
+            runCatching { repo.setTopTier(kind, entityId, tier) }
         }
     }
 
     fun saveTournament(t: UwuTournament) {
         viewModelScope.launch {
-            repo.saveTournament(t)
+            runCatching { repo.saveTournament(t) }
         }
     }
 
     fun deleteTournament(id: String) {
         viewModelScope.launch {
-            repo.deleteTournament(id)
-            showToast("Torneo eliminato")
+            runCatching { repo.deleteTournament(id) }
+                .onSuccess { showToast("Torneo eliminato") }
         }
     }
 
     fun ignoreUnresolved(nameId: String) {
         viewModelScope.launch {
-            repo.ignoreUnresolvedName(nameId)
-            showToast("Brano ignorato")
+            runCatching { repo.ignoreUnresolvedName(nameId) }
+                .onSuccess { showToast("Brano ignorato") }
         }
     }
 
     fun linkUnresolved(nameId: String, match: MatchedTrackResult) {
         viewModelScope.launch {
-            repo.manualLinkUnresolved(nameId, match)
-            showToast("Collegato a ${match.title}")
+            runCatching { repo.manualLinkUnresolved(nameId, match) }
+                .onSuccess { showToast("Collegato a ${match.title}") }
+                .onFailure { showToast(it.message ?: "Errore collegamento brano") }
         }
     }
 
@@ -230,9 +249,12 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         durationMs: Long
     ) {
         viewModelScope.launch {
-            val ok = repo.linkUnresolvedAsLocalTrack(nameId, title, artistsInput, albumName, durationMs)
-            if (ok) showToast("Salvato brano locale: ${title.trim()}")
-            else showToast("Inserisci almeno titolo e artista")
+            runCatching { repo.linkUnresolvedAsLocalTrack(nameId, title, artistsInput, albumName, durationMs) }
+                .onSuccess { ok ->
+                    if (ok) showToast("Salvato brano locale: ${title.trim()}")
+                    else showToast("Inserisci almeno titolo e artista")
+                }
+                .onFailure { showToast(it.message ?: "Errore salvataggio brano locale") }
         }
     }
 
@@ -244,35 +266,47 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         durationMs: Long
     ) {
         viewModelScope.launch {
-            val ok = repo.updateCustomLocalTrack(trackId, title, artistsInput, albumName, durationMs)
-            if (ok) showToast("Brano locale aggiornato")
-            else showToast("Inserisci almeno titolo e artista")
+            runCatching { repo.updateCustomLocalTrack(trackId, title, artistsInput, albumName, durationMs) }
+                .onSuccess { ok ->
+                    if (ok) showToast("Brano locale aggiornato")
+                    else showToast("Inserisci almeno titolo e artista")
+                }
+                .onFailure { showToast(it.message ?: "Errore aggiornamento brano locale") }
         }
     }
 
     fun addManualPlay(trackId: String, trackTitle: String, count: Int = 1) {
         viewModelScope.launch {
-            val added = repo.addManualTrackPlays(trackId, count)
-            if (added > 0) {
-                showToast(if (added == 1) "+1 ascolto aggiunto a $trackTitle" else "+$added ascolti aggiunti a $trackTitle")
-            }
+            runCatching { repo.addManualTrackPlays(trackId, count) }
+                .onSuccess { added ->
+                    if (added > 0) {
+                        showToast(if (added == 1) "+1 ascolto aggiunto a $trackTitle" else "+$added ascolti aggiunti a $trackTitle")
+                    }
+                }
+                .onFailure { showToast(it.message ?: "Errore aggiunta ascolto") }
         }
     }
 
     fun addManualAlbumPlays(albumName: String, trackIds: List<String>) {
         viewModelScope.launch {
-            val added = repo.addManualAlbumPlays(trackIds)
-            if (added > 0) {
-                showToast("+$added ascolti aggiunti a $albumName")
-            }
+            runCatching { repo.addManualAlbumPlays(trackIds) }
+                .onSuccess { added ->
+                    if (added > 0) {
+                        showToast("+$added ascolti aggiunti a $albumName")
+                    }
+                }
+                .onFailure { showToast(it.message ?: "Errore aggiunta ascolti album") }
         }
     }
 
     fun removeLastManualPlay(songId: String, trackTitle: String) {
         viewModelScope.launch {
-            val ok = repo.removeLastManualTrackPlay(songId)
-            if (ok) showToast("-1 ascolto manuale rimosso da $trackTitle")
-            else showToast("Nessun ascolto manuale da rimuovere")
+            runCatching { repo.removeLastManualTrackPlay(songId) }
+                .onSuccess { ok ->
+                    if (ok) showToast("-1 ascolto manuale rimosso da $trackTitle")
+                    else showToast("Nessun ascolto manuale da rimuovere")
+                }
+                .onFailure { showToast(it.message ?: "Errore rimozione ascolto") }
         }
     }
 
@@ -287,7 +321,7 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess {
                     onDone(null)
                     showToast("ListenBrainz collegato (${it.name} · ${it.playcount} ascolti)")
-                    repo.syncAll(runMatcher = true)
+                    runCatching { repo.syncAll(runMatcher = true) }
                 }
                 .onFailure { onDone(it.message ?: "Errore ListenBrainz") }
         }
@@ -295,8 +329,8 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnectListenBrainz() {
         viewModelScope.launch {
-            repo.disconnectListenBrainz()
-            showToast("ListenBrainz scollegato (tutti gli ascolti passati restano salvati)")
+            runCatching { repo.disconnectListenBrainz() }
+                .onSuccess { showToast("ListenBrainz scollegato (tutti gli ascolti passati restano salvati)") }
         }
     }
 
@@ -306,7 +340,7 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess {
                     onDone(null)
                     showToast("Last.fm collegato (${it.name})")
-                    repo.syncAll(runMatcher = true)
+                    runCatching { repo.syncAll(runMatcher = true) }
                 }
                 .onFailure { onDone(it.message ?: "Errore Last.fm") }
         }
@@ -314,29 +348,32 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnectLastFm() {
         viewModelScope.launch {
-            repo.disconnectLastFm()
-            showToast("Last.fm scollegato (tutti gli ascolti passati restano salvati)")
+            runCatching { repo.disconnectLastFm() }
+                .onSuccess { showToast("Last.fm scollegato (tutti gli ascolti passati restano salvati)") }
         }
     }
 
     fun saveSpotify(id: String, secret: String, onDone: (String?) -> Unit) {
         viewModelScope.launch {
-            val err = repo.saveSpotifyConfig(id, secret)
-            onDone(err)
-            if (err == null) showToast("Credenziali Spotify salvate")
+            runCatching { repo.saveSpotifyConfig(id, secret) }
+                .onSuccess { err ->
+                    onDone(err)
+                    if (err == null) showToast("Credenziali Spotify salvate")
+                }
+                .onFailure { onDone(it.message ?: "Errore Spotify") }
         }
     }
 
     fun saveGoals(goals: GoalsConfig) {
         viewModelScope.launch {
-            repo.saveGoalsConfig(goals)
-            showToast("Obiettivi salvati")
+            runCatching { repo.saveGoalsConfig(goals) }
+                .onSuccess { showToast("Obiettivi salvati") }
         }
     }
 
     fun toggleGoalsPause() {
         viewModelScope.launch {
-            repo.toggleGoalsPause()
+            runCatching { repo.toggleGoalsPause() }
         }
     }
 
@@ -346,7 +383,7 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess { summary ->
                     onDone(summary, null)
                     showToast("Importati ${summary.keptPlays} ascolti! Collego brani e album…")
-                    repo.runSmartMatcher(maxItems = 500)
+                    runCatching { repo.runSmartMatcher(maxItems = 500, force = true) }
                 }
                 .onFailure { onDone(null, it.message ?: "Errore importazione") }
         }

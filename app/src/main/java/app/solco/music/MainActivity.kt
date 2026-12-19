@@ -1,6 +1,7 @@
 package app.solco.music
 
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -50,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.delay
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -77,8 +79,6 @@ import app.solco.music.ui.screens.TrackDetailScreen
 import app.solco.music.ui.screens.UwuFufuScreen
 import app.solco.music.ui.theme.SolcoColors
 import app.solco.music.ui.theme.SolcoTheme
-import java.net.URLDecoder
-import java.net.URLEncoder
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -137,13 +137,15 @@ private fun SolcoRoot(vm: SolcoViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Lightweight automatic background poll every 15s while app is open (instant ListenBrainz sync!)
-    LaunchedEffect(state.phase) {
+    // Lightweight automatic background poll every 15s ONLY while app is foregrounded (STARTED)
+    LaunchedEffect(state.phase, lifecycleOwner) {
         if (state.phase != "ready") return@LaunchedEffect
-        vm.syncRecentAuto()
-        while (true) {
-            delay(15_000L)
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             vm.syncRecentAuto()
+            while (true) {
+                delay(15_000L)
+                vm.syncRecentAuto()
+            }
         }
     }
 
@@ -163,14 +165,28 @@ private fun SolcoRoot(vm: SolcoViewModel = viewModel()) {
             val backStack by nav.currentBackStackEntryAsState()
             val currentRoute = backStack?.destination?.route ?: "home"
 
+            fun safeBack() {
+                if (nav.previousBackStackEntry != null) {
+                    nav.popBackStack()
+                }
+            }
+
             fun navigateTo(rawRoute: String) {
-                val parts = rawRoute.split("/")
+                val parts = rawRoute.split("/", limit = 2)
                 val encoded = if (parts.size == 2 && parts[0] in listOf("artist", "album", "track")) {
-                    "${parts[0]}/${URLEncoder.encode(parts[1], "UTF-8")}"
+                    "${parts[0]}/${Uri.encode(parts[1])}"
                 } else rawRoute
                 nav.navigate(encoded) {
                     launchSingleTop = true
                 }
+            }
+
+            val activeTab = when {
+                currentRoute.startsWith("artist") -> "artists"
+                currentRoute.startsWith("album") -> "albums"
+                currentRoute.startsWith("track") || currentRoute == "singles" -> "singles"
+                currentRoute == "home" -> "home"
+                else -> "more"
             }
 
             AmbientBackdrop {
@@ -182,10 +198,23 @@ private fun SolcoRoot(vm: SolcoViewModel = viewModel()) {
                             currentRoute = currentRoute,
                             unresolvedCount = state.model.unresolved.size,
                             onSelect = { tabRoute ->
-                                nav.navigate(tabRoute) {
-                                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
+                                if (currentRoute == tabRoute) return@FloatingGlassBottomBar
+                                if (activeTab == tabRoute) {
+                                    // Pop back to the root of the currently active tab cleanly
+                                    val popped = nav.popBackStack(tabRoute, inclusive = false)
+                                    if (!popped) {
+                                        nav.navigate(tabRoute) {
+                                            popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                                            launchSingleTop = true
+                                            restoreState = false
+                                        }
+                                    }
+                                } else {
+                                    nav.navigate(tabRoute) {
+                                        popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
                                 }
                             }
                         )
@@ -206,22 +235,23 @@ private fun SolcoRoot(vm: SolcoViewModel = viewModel()) {
                             route = "artist/{id}",
                             arguments = listOf(navArgument("id") { type = NavType.StringType })
                         ) { entry ->
-                            val id = URLDecoder.decode(entry.arguments?.getString("id").orEmpty(), "UTF-8")
-                            ArtistDetailScreen(id, state, vm, onBack = { nav.popBackStack() }, onNavigate = ::navigateTo)
+                            // Navigation Compose already URL-decodes path arguments once; never double-decode!
+                            val id = entry.arguments?.getString("id").orEmpty()
+                            ArtistDetailScreen(id, state, vm, onBack = ::safeBack, onNavigate = ::navigateTo)
                         }
                         composable(
                             route = "album/{id}",
                             arguments = listOf(navArgument("id") { type = NavType.StringType })
                         ) { entry ->
-                            val id = URLDecoder.decode(entry.arguments?.getString("id").orEmpty(), "UTF-8")
-                            AlbumDetailScreen(id, state, vm, onBack = { nav.popBackStack() }, onNavigate = ::navigateTo)
+                            val id = entry.arguments?.getString("id").orEmpty()
+                            AlbumDetailScreen(id, state, vm, onBack = ::safeBack, onNavigate = ::navigateTo)
                         }
                         composable(
                             route = "track/{id}",
                             arguments = listOf(navArgument("id") { type = NavType.StringType })
                         ) { entry ->
-                            val id = URLDecoder.decode(entry.arguments?.getString("id").orEmpty(), "UTF-8")
-                            TrackDetailScreen(id, state, vm, onBack = { nav.popBackStack() }, onNavigate = ::navigateTo)
+                            val id = entry.arguments?.getString("id").orEmpty()
+                            TrackDetailScreen(id, state, vm, onBack = ::safeBack, onNavigate = ::navigateTo)
                         }
 
                         composable(
@@ -229,28 +259,25 @@ private fun SolcoRoot(vm: SolcoViewModel = viewModel()) {
                             arguments = listOf(navArgument("tab") { defaultValue = "album" })
                         ) { entry ->
                             val tab = entry.arguments?.getString("tab") ?: "album"
-                            ReviewsScreen(tab, state, vm, onBack = { nav.popBackStack() }, onNavigate = ::navigateTo)
-                        }
-                        composable("reviews") {
-                            ReviewsScreen("album", state, vm, onBack = { nav.popBackStack() }, onNavigate = ::navigateTo)
+                            ReviewsScreen(tab, state, vm, onBack = ::safeBack, onNavigate = ::navigateTo)
                         }
                         composable("releases") {
-                            ReleasesScreen(state, vm, onBack = { nav.popBackStack() }, onNavigate = ::navigateTo)
+                            ReleasesScreen(state, vm, onBack = ::safeBack, onNavigate = ::navigateTo)
                         }
                         composable("top") {
-                            TopScreen(state, vm, onBack = { nav.popBackStack() }, onNavigate = ::navigateTo)
+                            TopScreen(state, vm, onBack = ::safeBack, onNavigate = ::navigateTo)
                         }
                         composable("uwu") {
-                            UwuFufuScreen(state, vm, onBack = { nav.popBackStack() })
+                            UwuFufuScreen(state, vm, onBack = ::safeBack)
                         }
                         composable("pending") {
-                            PendingScreen(state, vm, onBack = { nav.popBackStack() })
+                            PendingScreen(state, vm, onBack = ::safeBack)
                         }
                         composable("import") {
-                            ImportScreen(state, vm, onBack = { nav.popBackStack() })
+                            ImportScreen(state, vm, onBack = ::safeBack)
                         }
                         composable("settings") {
-                            SettingsScreen(state, vm, onBack = { nav.popBackStack() })
+                            SettingsScreen(state, vm, onBack = ::safeBack)
                         }
                     }
                 }

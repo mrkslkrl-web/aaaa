@@ -7,12 +7,14 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import app.solco.music.data.repository.SolcoRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Periodic Android JobService (every 15 minutes, network-aware, persists across reboots)
@@ -23,24 +25,33 @@ class SolcoSyncJobService : JobService() {
 
     private var scope: CoroutineScope? = null
     private var runningJob: Job? = null
+    private val stopped = AtomicBoolean(false)
 
     override fun onStartJob(params: JobParameters?): Boolean {
+        stopped.set(false)
+        scope?.cancel()
         val jobScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         scope = jobScope
         runningJob = jobScope.launch {
             try {
-                val repo = SolcoRepository(applicationContext)
+                val repo = SolcoRepository.getInstance(applicationContext)
                 repo.syncListenBrainzBackground()
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {
                 // Silent background retry on next scheduled window
             } finally {
-                jobFinished(params, false)
+                if (!stopped.get()) {
+                    jobFinished(params, false)
+                }
+                jobScope.cancel()
             }
         }
         return true
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {
+        stopped.set(true)
         runningJob?.cancel()
         scope?.cancel()
         scope = null

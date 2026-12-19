@@ -683,8 +683,164 @@ class SolcoCoreEnginesTest {
         assertEquals(480_000L, stats.totalMs)
         assertEquals(480_000L, stats.artist[art]?.ms)
     }
+
+    @Test
+    fun singleVsAlbumDedup_singleNeverSwallowsFullAlbumAndStandardBeatsDeluxe() {
+        val artId = "1234567890123456789012"
+        val spSingleId = "ssssssssssssssssssssss"
+        val dzAlbumId = "dz:9001"
+        val stdSpId = "aaaaaaaaaaaaaaaaaaaaaa"
+        val dlxSpId = "bbbbbbbbbbbbbbbbbbbbbb"
+
+        val albumTracks = (1..10).associate { i ->
+            "dz:t$i" to TrackRecord("dz:t$i", "Track $i", dzAlbumId, 200_000L, null, """[["$artId","Lazza"]]""", null, "ok", 1, i)
+        }
+        val stdTracks = (1..4).associate { i ->
+            "st$i" to TrackRecord("st$i", "Hit $i", stdSpId, 190_000L, null, """[["$artId","Lazza"]]""", null, "ok", 1, i)
+        }
+        val dlxTracks = (1..5).associate { i ->
+            "dx$i" to TrackRecord("dx$i", "Hit $i", dlxSpId, 190_000L, null, """[["$artId","Lazza"]]""", null, "ok", 1, i)
+        }
+
+        val raw = RawStoreSnapshot(
+            artists = mapOf(artId to ArtistRecord(artId, "Lazza", null, "ok")),
+            tracks = albumTracks + stdTracks + dlxTracks + mapOf(
+                "spSingleTr" to TrackRecord("spSingleTr", "Locura", spSingleId, 210_000L, null, """[["$artId","Lazza"]]""", null, "ok", 1, 1)
+            ),
+            albums = mapOf(
+                spSingleId to AlbumRecord(spSingleId, "Locura", "single", 1, "2024-09-01", null, """[["$artId","Lazza"]]""", """["spSingleTr"]""", "ok"),
+                dzAlbumId to AlbumRecord(dzAlbumId, "Locura", "album", 10, "2024-09-20", null, """[["$artId","Lazza"]]""", albumTracks.keys.joinToString(",", "[", "]") { "\"$it\"" }, "ok"),
+                dlxSpId to AlbumRecord(dlxSpId, "Sirio (Deluxe)", "album", 5, "2023-01-01", null, """[["$artId","Lazza"]]""", dlxTracks.keys.joinToString(",", "[", "]") { "\"$it\"" }, "ok"),
+                stdSpId to AlbumRecord(stdSpId, "Sirio", "album", 4, "2022-04-08", null, """[["$artId","Lazza"]]""", stdTracks.keys.joinToString(",", "[", "]") { "\"$it\"" }, "ok")
+            )
+        )
+
+        val model = ModelEngine.buildModel(raw)
+
+        // 1-track Spotify single MUST NOT swallow the 10-track Deezer album of the same title
+        assertEquals(dzAlbumId, model.albumCanon[dzAlbumId])
+        assertNull(model.albums[dzAlbumId]?.aliasOf)
+        assertTrue(model.albumCanon[spSingleId] != dzAlbumId)
+
+        // Standard Edition MUST beat Deluxe Edition as canonical album ID
+        assertEquals(stdSpId, model.albumCanon[stdSpId])
+        assertEquals(stdSpId, model.albumCanon[dlxSpId])
+        assertNull(model.albums[stdSpId]?.aliasOf)
+    }
+
+    @Test
+    fun partialAlbum_neverReportsFalseFullPlaysWhenTracksNotAllLoaded() {
+        val artId = "1234567890123456789012"
+        val alId = "aaaaaaaaaaaaaaaaaaaaaa"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(artId to ArtistRecord(artId, "Marracash", null, "ok")),
+            albums = mapOf(
+                alId to AlbumRecord(alId, "Persona", "album", 14, "2019-10-31", null, """[["$artId","Marracash"]]""", """["t1","t2"]""", "part")
+            ),
+            tracks = mapOf(
+                "t1" to TrackRecord("t1", "Body Parts", alId, 200_000L, null, """[["$artId","Marracash"]]""", null, "ok", 1, 1),
+                "t2" to TrackRecord("t2", "Qualcosa in cui credere", alId, 210_000L, null, """[["$artId","Marracash"]]""", null, "ok", 1, 2)
+            ),
+            chunks = mapOf(
+                "sp:2026-12" to ChunkRecord(
+                    "sp:2026-12",
+                    "sp",
+                    """[[1700001000,200000,"t1"],[1700001300,200000,"t1"],[1700001600,210000,"t2"],[1700001900,210000,"t2"]]""",
+                    4
+                )
+            )
+        )
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+        val alStat = stats.album[alId]
+        assertNotNull(alStat)
+        assertEquals(4, alStat!!.totalPlays)
+        assertEquals(0, alStat.fullPlays)
+    }
+
+    @Test
+    fun textNormalizer_handlesOxfordCommaInitialismsWordBoundariesAndInlineFeat() {
+        assertEquals(listOf("A", "B", "C"), TextNormalizer.splitArtistString("A, B, & C"))
+        assertEquals(listOf("MACE", "Noyz Narcos"), TextNormalizer.splitArtistString("MACE, feat. Noyz Narcos"))
+        assertEquals(listOf("R.E.M."), TextNormalizer.splitArtistString("R.E.M."))
+        assertEquals("goldfinger", TextNormalizer.cleanTrackTitle("Goldfinger"))
+        assertEquals("track goldfinger", TextNormalizer.cleanTrackTitle("Track (Goldfinger)"))
+        assertEquals("track", TextNormalizer.cleanTrackTitle("Track (Deluxe Edition)"))
+        assertEquals(emptyList<String>(), TextNormalizer.extractFeaturingArtists("Featuring You"))
+        assertEquals(listOf("Sfera Ebbasta"), TextNormalizer.extractFeaturingArtists("Mamma Mia feat. Sfera Ebbasta - Remix"))
+    }
+
+    @Test
+    fun scrobbleTracker_staticPositionZeroNeverTriggersFalseRepeat() {
+        val tracker = app.solco.music.service.ScrobbleSessionTracker()
+        tracker.onMediaUpdate(
+            pkg = "com.melo.player", artist = "Tony Boy", track = "Respiro", album = "",
+            durationMs = 180_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 0L, nowRt = 0L, nowSec = 1700000000L
+        )
+        assertNotNull(tracker.onTick(nowRt = 35_000L))
+
+        // Player emits repeated updates with static positionMs = 0 (broken player pos reporting)
+        val staticTick = tracker.onMediaUpdate(
+            pkg = "com.melo.player", artist = "Tony Boy", track = "Respiro", album = "",
+            durationMs = 180_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 0L, nowRt = 90_000L, nowSec = 1700000090L
+        )
+        assertTrue("Static pos=0 must NOT reset scrobbled flag", staticTick.activeSession?.scrobbled == true)
+        assertNull(tracker.onTick(nowRt = 130_000L))
+
+        // Genuine progression past 15s followed by wrap to 1s DOES trigger a real repeat
+        tracker.onMediaUpdate(
+            pkg = "com.melo.player", artist = "Tony Boy", track = "Respiro", album = "",
+            durationMs = 180_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 120_000L, nowRt = 135_000L, nowSec = 1700000135L
+        )
+        val realRepeat = tracker.onMediaUpdate(
+            pkg = "com.melo.player", artist = "Tony Boy", track = "Respiro", album = "",
+            durationMs = 180_000L, artUri = null,
+            isPlaying = true, isBuffering = false, isPausedOrStopped = false,
+            positionMs = 1_000L, nowRt = 185_000L, nowSec = 1700000185L
+        )
+        assertFalse("Real progression + wrap to 1s MUST start new repeat session", realRepeat.activeSession?.scrobbled ?: true)
+    }
+
+    @Test
+    fun ratingEngine_rawBayesianBreaksTiesAndAlignsExplicitRatingPrecedence() {
+        val tracks14 = RatingEngine.encodeTrackReviews((1..14).associate { "t$it" to TrackReviewEntry(mood = Mood.GOOD.value) })
+        val tracks20 = RatingEngine.encodeTrackReviews((1..20).associate { "t$it" to TrackReviewEntry(mood = Mood.GOOD.value) })
+        val r14 = ReviewRecord("album:14", "album", "14", tracksJson = tracks14)
+        val r20 = ReviewRecord("album:20", "album", "20", tracksJson = tracks20)
+        assertTrue(
+            "20-track all-Bello (${RatingEngine.sortScore(r20)}) should sort strictly above 14-track (${RatingEngine.sortScore(r14)})",
+            RatingEngine.sortScore(r20) > RatingEngine.sortScore(r14)
+        )
+
+        val both = ReviewRecord("artist:1", "artist", "1", rating = 9.0, mood = Mood.OK.value)
+        assertEquals(9.0, RatingEngine.sortScore(both), 1e-6)
+        assertEquals(9.0, RatingEngine.displayScore(both, true).first!!, 1e-6)
+    }
+
+    @Test
+    fun modelEngine_manualPlayCountsTrackedPerCanonicalSong() {
+        val art = "1111111111111111111111"
+        val t1 = "ttttttttttttttttttttt1"
+        val t2 = "ttttttttttttttttttttt2"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(art to ArtistRecord(art, "Kid Yugi", null, "ok")),
+            tracks = mapOf(
+                t1 to TrackRecord(t1, "Eva", null, 180_000L, "IT999", """[["$art","Kid Yugi"]]""", null, "ok"),
+                t2 to TrackRecord(t2, "Eva", null, 180_000L, "it999", """[["$art","Kid Yugi"]]""", null, "ok")
+            ),
+            chunks = mapOf(
+                "man:2026-12" to ChunkRecord("man:2026-12", "man", """[[1700001000,180000,"$t1"],[1700001001,180000,"$t2"]]""", 2)
+            )
+        )
+        val model = ModelEngine.buildModel(raw)
+        val canonSong = model.songOf[t1]!!
+        assertEquals(canonSong, model.songOf[t2])
+        assertEquals(2, model.manualPlayCounts[canonSong])
+    }
 }
-
-
-
-

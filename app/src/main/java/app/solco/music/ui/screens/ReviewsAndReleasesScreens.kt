@@ -50,6 +50,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,22 +99,53 @@ fun ReviewsScreen(
     onBack: () -> Unit,
     onNavigate: (String) -> Unit
 ) {
-    var tab by remember(initialTab) { mutableStateOf(initialTab.ifBlank { "album" }) }
-    var sortBy by remember { mutableStateOf("rating") }
+    var tab by rememberSaveable(initialTab) { mutableStateOf(initialTab.ifBlank { "album" }) }
+    var sortBy by rememberSaveable { mutableStateOf("rating") }
     val showCalc = state.showCalculatedAlbumScore
     val listState = rememberLazyListState()
+    var prevScrollKey by remember { mutableStateOf<Pair<String, String>?>(null) }
     LaunchedEffect(tab, sortBy) {
-        listState.scrollToItem(0)
+        val key = tab to sortBy
+        if (prevScrollKey != null && prevScrollKey != key) {
+            listState.scrollToItem(0)
+        }
+        prevScrollKey = key
     }
 
-    val activeAll = remember(state.reviews) { state.reviews.values.filter { it.del == 0 } }
-    val counts = remember(activeAll) {
+    val activeAll = remember(state.reviews) {
+        state.reviews.values
+            .filter { it.del == 0 }
+            .sortedByDescending { maxOf(it.u, it.created) }
+    }
+
+    val counts = remember(activeAll, state.model) {
+        val model = state.model
+        val seenAlbum = HashSet<String>()
+        val seenTrack = HashSet<String>()
+        val seenArtist = HashSet<String>()
+        for (r in activeAll) {
+            when (r.et) {
+                "album" -> {
+                    val cid = model.albumCanon[r.eid] ?: r.eid
+                    if (model.albums[cid] != null) seenAlbum.add(cid)
+                }
+                "track" -> {
+                    val cid = model.songOf[r.eid] ?: r.eid
+                    if (model.songs[cid] != null) seenTrack.add(cid)
+                }
+                "artist" -> {
+                    val cid = model.artistCanon[r.eid] ?: r.eid
+                    if (model.artists[cid] != null) seenArtist.add(cid)
+                }
+            }
+        }
         mapOf(
-            "album" to activeAll.count { it.et == "album" },
-            "track" to activeAll.count { it.et == "track" },
-            "artist" to activeAll.count { it.et == "artist" }
+            "album" to seenAlbum.size,
+            "track" to seenTrack.size,
+            "artist" to seenArtist.size
         )
     }
+    val totalVisibleReviews = remember(counts) { counts.values.sum() }
 
     val goal = remember(activeAll, state.kv, tab) {
         if (tab == "artist") null else ModelEngine.computeGoalProgress(activeAll, tab, state.goalsConfig)
@@ -204,7 +236,7 @@ fun ReviewsScreen(
             }
             Column {
                 Text("Recensioni", style = MaterialTheme.typography.headlineMedium)
-                Text("${formatInt(activeAll.size)} totali", style = MaterialTheme.typography.bodyMedium)
+                Text("${formatInt(totalVisibleReviews)} totali", style = MaterialTheme.typography.bodyMedium)
             }
         }
 
@@ -311,7 +343,7 @@ fun ReviewsScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
                 verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                items(rows, key = { it.review.id }) { row ->
+                items(rows, key = { it.canonicalId }) { row ->
                     GlassCard(
                         onClick = { onNavigate("$tab/${row.canonicalId}") },
                         contentPadding = PaddingValues(12.dp)
@@ -366,21 +398,25 @@ fun ReleasesScreen(
     onNavigate: (String) -> Unit
 ) {
     val context = LocalContext.current
-    var tab by remember { mutableStateOf("today") } // "today", "week", "saved"
+    var tab by rememberSaveable { mutableStateOf("today") } // "today", "week", "saved"
+    var openingRelease by remember { mutableStateOf(false) }
     val today = MusicApiClients.todayDate()
-    val savedIds = remember(state.kv) { state.savedReleases.map { it.id }.toSet() }
+    val releasesUnique = remember(state.releases) { state.releases.distinctBy { it.id } }
+    val savedUnique = remember(state.kv) { state.savedReleases.distinctBy { it.id } }
+    val savedIds = remember(savedUnique) { savedUnique.map { it.id }.toSet() }
+    val todayCount = remember(releasesUnique, today) { releasesUnique.count { it.date == today } }
 
     LaunchedEffect(Unit) {
-        if (state.releases.isEmpty() && !state.releaseScan.scanning) {
+        if (releasesUnique.isEmpty() && !state.releaseScan.scanning) {
             vm.scanReleases(force = false)
         }
     }
 
-    val list = remember(state.releases, state.kv, tab, today) {
+    val list = remember(releasesUnique, savedUnique, tab, today) {
         when (tab) {
-            "today" -> state.releases.filter { it.date == today }
-            "week" -> state.releases
-            else -> state.savedReleases
+            "today" -> releasesUnique.filter { it.date == today }
+            "week" -> releasesUnique
+            else -> savedUnique
         }
     }
 
@@ -455,11 +491,10 @@ fun ReleasesScreen(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val todayCount = state.releases.count { it.date == today }
             listOf(
                 "today" to "Oggi ($todayCount)",
-                "week" to "Ultimi 7 giorni (${state.releases.size})",
-                "saved" to "Salvate (${state.savedReleases.size})"
+                "week" to "Ultimi 7 giorni (${releasesUnique.size})",
+                "saved" to "Salvate (${savedUnique.size})"
             ).forEach { (k, lbl) ->
                 val sel = tab == k
                 FilterChip(
@@ -485,7 +520,13 @@ fun ReleasesScreen(
             )
         } else {
             val relListState = rememberLazyListState()
-            LaunchedEffect(tab) { relListState.scrollToItem(0) }
+            var prevRelTab by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(tab) {
+                if (prevRelTab != null && prevRelTab != tab) {
+                    relListState.scrollToItem(0)
+                }
+                prevRelTab = tab
+            }
             LazyColumn(
                 state = relListState,
                 modifier = Modifier.fillMaxSize(),
@@ -497,8 +538,13 @@ fun ReleasesScreen(
                         item = item,
                         saved = item.id in savedIds,
                         onOpenInApp = {
-                            vm.openReleaseAlbum(item) { albumId ->
-                                onNavigate("album/$albumId")
+                            if (!openingRelease) {
+                                openingRelease = true
+                                vm.openReleaseAlbum(
+                                    item = item,
+                                    onOpenAlbumId = { albumId -> onNavigate("album/$albumId") },
+                                    onFinished = { openingRelease = false }
+                                )
                             }
                         },
                         onToggleSave = { vm.toggleSavedRelease(item) },
