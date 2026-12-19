@@ -496,6 +496,7 @@ class SolcoRepository(
                         if (u > maxU) maxU = u
                         val src = (d["src"] as? String) ?: when {
                             id.startsWith("sp") -> "sp"
+                            id.startsWith("man:") -> "man"
                             id.startsWith("loc:") -> "loc"
                             id.startsWith("lb:") -> "lb"
                             else -> "lfm"

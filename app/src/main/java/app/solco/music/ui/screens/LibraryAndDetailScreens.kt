@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.RateReview
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Schedule
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -58,6 +60,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -257,7 +260,12 @@ fun LibraryScreen(
 
     val maxPlays = remember(rows) { (rows.maxOfOrNull { it.plays } ?: 1).coerceAtLeast(1) }
     val maxMsVal = remember(rows) { (rows.maxOfOrNull { it.ms } ?: 1L).coerceAtLeast(1L) }
-    val showArtistPodium = kind == "artist" && (sortBy == "plays" || sortBy == "time") && query.isBlank() && rows.size >= 3
+    val hasMinFilter = minMinutes > 0 || maxMinutes != null
+    val hasAnyFilter = hasMinFilter || query.isNotBlank() || (kind == "track" && albumFilter != "all")
+    val headerPlays = remember(rows, stats, hasAnyFilter) { if (hasAnyFilter) rows.sumOf { it.plays } else stats.totalPlays }
+    val headerMs = remember(rows, stats, hasAnyFilter) { if (hasAnyFilter) rows.sumOf { it.ms } else stats.totalMs }
+    // Show Top-3 podium ONLY when unfiltered (so when filtering by minutes or searching, ALL results including #1-#3 appear cleanly in the filtered list!)
+    val showArtistPodium = kind == "artist" && (sortBy == "plays" || sortBy == "time") && !hasAnyFilter && rows.size >= 3
     val listRows = if (showArtistPodium) rows.drop(3) else rows
     val rankOffset = if (showArtistPodium) 3 else 0
 
@@ -267,12 +275,20 @@ fun LibraryScreen(
         else -> "Singoli & Brani"
     }
 
+    val minFilterChipLabel = when {
+        minMinutes > 0 && maxMinutes != null -> "${minMinutes}m–${maxMinutes}m"
+        maxMinutes != null -> "≤ ${maxMinutes}m"
+        minMinutes >= 60 && minMinutes % 60 == 0 -> "≥ ${minMinutes / 60}h"
+        minMinutes > 0 -> "≥ ${minMinutes}m"
+        else -> "Minuti"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
     ) {
-        // Header with prominent total plays summary + Refresh artist photos action
+        // Header with prominent total plays summary + manual action button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -283,7 +299,7 @@ fun LibraryScreen(
             Column {
                 Text(title, style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    "${formatInt(rows.size)} elementi · ${formatInt(stats.totalPlays)} ascolti · ${formatDurationShort(stats.totalMs)}",
+                    "${formatInt(rows.size)} elementi · ${formatInt(headerPlays)} ascolti · ${formatDurationShort(headerMs)}",
                     style = MaterialTheme.typography.labelMedium,
                     color = SolcoColors.AccentCyan
                 )
@@ -354,13 +370,38 @@ fun LibraryScreen(
         Spacer(Modifier.height(6.dp))
         PeriodChipRow(selectedPeriod = period, years = state.model.years, onSelect = { period = it })
 
+        // Clean single row: Sort chips + compact Minutes filter trigger chip!
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 3.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            FilterChip(
+                selected = hasMinFilter,
+                onClick = { showCustomMinDialog = true },
+                leadingIcon = {
+                    Icon(
+                        Icons.Rounded.Schedule,
+                        contentDescription = null,
+                        modifier = Modifier.size(15.dp),
+                        tint = if (hasMinFilter) SolcoColors.AccentMint else SolcoColors.AccentCyan
+                    )
+                },
+                label = {
+                    Text(
+                        minFilterChipLabel,
+                        fontSize = 12.sp,
+                        fontWeight = if (hasMinFilter) FontWeight.Bold else FontWeight.Medium
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = SolcoColors.AccentMint.copy(alpha = 0.22f),
+                    selectedLabelColor = SolcoColors.AccentMint
+                )
+            )
             listOf(
                 "plays" to "Più ascoltati",
                 "time" to "Più minuti",
@@ -379,55 +420,6 @@ fun LibraryScreen(
                     )
                 )
             }
-        }
-
-        // Total minutes listened filter row (works on Artisti, Album AND Singoli!)
-        val presets = remember(kind) {
-            if (kind == "track") listOf(0 to "Tutti i min", 5 to "≥ 5m", 15 to "≥ 15m", 30 to "≥ 30m", 60 to "≥ 1h", 180 to "≥ 3h")
-            else listOf(0 to "Tutti i min", 10 to "≥ 10m", 30 to "≥ 30m", 60 to "≥ 1h", 180 to "≥ 3h", 300 to "≥ 5h", 600 to "≥ 10h")
-        }
-        val isCustomMinActive = maxMinutes != null || (minMinutes > 0 && presets.none { it.first == minMinutes })
-        val customMinLabel = when {
-            minMinutes > 0 && maxMinutes != null -> "${minMinutes}m–${maxMinutes}m"
-            maxMinutes != null -> "≤ ${maxMinutes}m"
-            minMinutes > 0 -> "≥ ${minMinutes}m"
-            else -> "Minuti…"
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                Icons.Rounded.Schedule,
-                contentDescription = null,
-                tint = SolcoColors.AccentCyan,
-                modifier = Modifier.size(16.dp)
-            )
-            presets.forEach { (mins, lbl) ->
-                val sel = maxMinutes == null && minMinutes == mins
-                FilterChip(
-                    selected = sel,
-                    onClick = { minMinutes = mins; maxMinutes = null },
-                    label = { Text(lbl, fontSize = 11.sp, fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = SolcoColors.AccentCyan.copy(alpha = 0.22f),
-                        selectedLabelColor = SolcoColors.AccentCyan
-                    )
-                )
-            }
-            FilterChip(
-                selected = isCustomMinActive,
-                onClick = { showCustomMinDialog = true },
-                label = { Text(customMinLabel, fontSize = 11.sp, fontWeight = if (isCustomMinActive) FontWeight.Bold else FontWeight.Medium) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = SolcoColors.AccentMint.copy(alpha = 0.22f),
-                    selectedLabelColor = SolcoColors.AccentMint
-                )
-            )
         }
 
         if (kind == "track") {
@@ -474,7 +466,7 @@ fun LibraryScreen(
                     else -> Icons.Rounded.MusicNote
                 },
                 title = "Nessun risultato",
-                subtitle = if (minMinutes > 0 || maxMinutes != null)
+                subtitle = if (hasMinFilter)
                     "Nessun elemento rientra nel filtro minuti selezionato."
                 else
                     "Prova a cambiare periodo, ricerca o sincronizza gli ascolti."
@@ -486,13 +478,14 @@ fun LibraryScreen(
                 contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 98.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Top-3 Artist Podium Hero!
+                // Top-3 Artist Podium Hero (unfiltered only, displays minutes when sorted by time!)
                 if (showArtistPodium) {
                     item(key = "artist_podium") {
                         ArtistPodiumHero(
                             first = rows[0],
                             second = rows[1],
                             third = rows[2],
+                            sortByTime = sortBy == "time",
                             onClick = { onNavigate("artist/$it") }
                         )
                     }
@@ -626,6 +619,10 @@ fun LibraryScreen(
     }
 
     if (showCustomMinDialog) {
+        val presets = remember(kind) {
+            if (kind == "track") listOf(0 to "Tutti", 5 to "≥ 5m", 15 to "≥ 15m", 30 to "≥ 30m", 60 to "≥ 1h", 180 to "≥ 3h")
+            else listOf(0 to "Tutti", 10 to "≥ 10m", 30 to "≥ 30m", 60 to "≥ 1h", 180 to "≥ 3h", 300 to "≥ 5h", 600 to "≥ 10h")
+        }
         var minInput by remember(minMinutes) { mutableStateOf(if (minMinutes > 0) minMinutes.toString() else "") }
         var maxInput by remember(maxMinutes) { mutableStateOf(maxMinutes?.toString().orEmpty()) }
         AlertDialog(
@@ -633,11 +630,22 @@ fun LibraryScreen(
             title = { Text("Filtra per minuti ascoltati") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Mostra solo elementi ascoltati per un numero di minuti compreso in questa fascia.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SolcoColors.TextSecondary
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        presets.forEach { (mins, lbl) ->
+                            val sel = maxInput.isBlank() && (minInput.toIntOrNull() ?: 0) == mins
+                            FilterChip(
+                                selected = sel,
+                                onClick = {
+                                    minInput = if (mins > 0) mins.toString() else ""
+                                    maxInput = ""
+                                },
+                                label = { Text(lbl, fontSize = 11.sp) }
+                            )
+                        }
+                    }
                     OutlinedTextField(
                         value = minInput,
                         onValueChange = { minInput = it.filter(Char::isDigit) },
@@ -650,7 +658,7 @@ fun LibraryScreen(
                         value = maxInput,
                         onValueChange = { maxInput = it.filter(Char::isDigit) },
                         label = { Text("Minuti massimi (opzionale)") },
-                        placeholder = { Text("Lascia vuoto = nessun limite") },
+                        placeholder = { Text("Vuoto = nessun limite") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth()
@@ -659,8 +667,15 @@ fun LibraryScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    minMinutes = minInput.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                    maxMinutes = maxInput.toIntOrNull()?.takeIf { it > 0 }
+                    val rawMin = minInput.toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val rawMax = maxInput.toIntOrNull()?.takeIf { it > 0 }
+                    if (rawMax != null && rawMin > rawMax) {
+                        minMinutes = rawMax
+                        maxMinutes = rawMin
+                    } else {
+                        minMinutes = rawMin
+                        maxMinutes = rawMax
+                    }
                     showCustomMinDialog = false
                 }) { Text("Applica", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold) }
             },
@@ -680,6 +695,7 @@ private fun ArtistPodiumHero(
     first: LibraryRowItem,
     second: LibraryRowItem,
     third: LibraryRowItem,
+    sortByTime: Boolean,
     onClick: (String) -> Unit
 ) {
     GlassCard(
@@ -698,6 +714,7 @@ private fun ArtistPodiumHero(
                 rank = 2,
                 avatarSize = 72.dp,
                 ringColor = Color(0xFFD0D9E6),
+                sortByTime = sortByTime,
                 onClick = { onClick(second.id) }
             )
             PodiumSlot(
@@ -706,6 +723,7 @@ private fun ArtistPodiumHero(
                 rank = 1,
                 avatarSize = 94.dp,
                 ringColor = SolcoColors.AccentGold,
+                sortByTime = sortByTime,
                 onClick = { onClick(first.id) }
             )
             PodiumSlot(
@@ -714,6 +732,7 @@ private fun ArtistPodiumHero(
                 rank = 3,
                 avatarSize = 68.dp,
                 ringColor = Color(0xFFE09F67),
+                sortByTime = sortByTime,
                 onClick = { onClick(third.id) }
             )
         }
@@ -727,6 +746,7 @@ private fun PodiumSlot(
     rank: Int,
     avatarSize: androidx.compose.ui.unit.Dp,
     ringColor: Color,
+    sortByTime: Boolean,
     onClick: () -> Unit
 ) {
     Column(
@@ -735,7 +755,7 @@ private fun PodiumSlot(
             .clickable(onClick = onClick)
             .padding(vertical = 4.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Box(contentAlignment = Alignment.BottomCenter) {
             Box(
@@ -770,13 +790,19 @@ private fun PodiumSlot(
                 .padding(horizontal = 9.dp, vertical = 3.dp)
         ) {
             Text(
-                text = "${formatInt(item.plays)} ascolti",
+                text = if (sortByTime) formatDurationShort(item.ms) else "${formatInt(item.plays)} ascolti",
                 color = ringColor,
                 fontWeight = FontWeight.ExtraBold,
                 fontSize = if (rank == 1) 12.sp else 11.sp,
                 maxLines = 1
             )
         }
+        Text(
+            text = if (sortByTime) "${formatInt(item.plays)} ascolti" else formatDurationShort(item.ms),
+            color = SolcoColors.TextMuted,
+            fontSize = 10.sp,
+            maxLines = 1
+        )
     }
 }
 
@@ -973,6 +999,7 @@ fun ArtistDetailScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AlbumDetailScreen(
     albumId: String,
@@ -989,7 +1016,8 @@ fun AlbumDetailScreen(
     val calcScore = remember(trackReviewMap) { RatingEngine.computeFromTracks(trackReviewMap) }
 
     var showReviewSheet by remember { mutableStateOf(false) }
-    var confirmAddFullAlbum by remember { mutableStateOf(false) }
+    var showBatchManualSheet by remember { mutableStateOf(false) }
+    var pendingConfirmTracks by remember { mutableStateOf<List<Pair<String, Int>>?>(null) }
 
     LaunchedEffect(canonId) {
         vm.ensureAlbumLoaded(canonId)
@@ -1000,7 +1028,7 @@ fun AlbumDetailScreen(
         return
     }
 
-    val tracks = remember(state.model, album) {
+    val tracks = remember(state.model, state.statsAll, album) {
         val seen = LinkedHashSet<String>()
         album.tracks.mapNotNull { tid ->
             val tr = state.model.tracks[tid] ?: return@mapNotNull null
@@ -1012,7 +1040,6 @@ fun AlbumDetailScreen(
 
     val discs = remember(tracks) { tracks.map { it.second.disc }.distinct().sorted() }
     val offDiscs = state.model.discOff[canonId].orEmpty().toSet()
-    val activeTracks = remember(tracks, offDiscs) { tracks.filter { it.second.disc !in offDiscs } }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().statusBarsPadding(),
@@ -1020,8 +1047,23 @@ fun AlbumDetailScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro", tint = SolcoColors.TextPrimary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro", tint = SolcoColors.TextPrimary)
+                }
+                if (tracks.isNotEmpty()) {
+                    IconButton(onClick = { showBatchManualSheet = true }) {
+                        Icon(
+                            Icons.Rounded.PlaylistAdd,
+                            contentDescription = "Segna ascolti manuali",
+                            tint = SolcoColors.TextSecondary
+                        )
+                    }
+                }
             }
         }
 
@@ -1072,22 +1114,13 @@ fun AlbumDetailScreen(
                     )
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { showReviewSheet = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentViolet)
-                    ) {
-                        Icon(Icons.Rounded.RateReview, contentDescription = null, tint = Color(0xFF07070D), modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (review != null) "Recensione" else "Recensisci", color = Color(0xFF07070D), fontWeight = FontWeight.Bold)
-                    }
-                    if (activeTracks.isNotEmpty()) {
-                        OutlinedButton(onClick = { confirmAddFullAlbum = true }) {
-                            Icon(Icons.Rounded.Add, contentDescription = null, tint = SolcoColors.AccentMint, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("+1 album", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold)
-                        }
-                    }
+                Button(
+                    onClick = { showReviewSheet = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentViolet)
+                ) {
+                    Icon(Icons.Rounded.RateReview, contentDescription = null, tint = Color(0xFF07070D), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (review != null) "Modifica recensione & voti brani" else "Recensisci album", color = Color(0xFF07070D), fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1117,16 +1150,7 @@ fun AlbumDetailScreen(
             }
         }
 
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Tracce (${tracks.size})", style = MaterialTheme.typography.titleLarge)
-                Text("Tocca +1 per segnare un ascolto", style = MaterialTheme.typography.labelSmall, color = SolcoColors.TextMuted)
-            }
-        }
+        item { Text("Tracce (${tracks.size})", style = MaterialTheme.typography.titleLarge) }
 
         itemsIndexed(tracks, key = { _, t -> t.first }) { idx, (sid, tr, plays) ->
             val tEntry = trackReviewMap[sid]
@@ -1169,43 +1193,176 @@ fun AlbumDetailScreen(
                     if (tMood != null) {
                         ScoreBadge(score = null, mood = tMood)
                     }
-                    // Instant +1 manual play button for this track (ideal after YouTube reactions / offline plays!)
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(SolcoColors.AccentMint.copy(alpha = 0.16f))
-                            .border(1.dp, SolcoColors.AccentMint.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                            .clickable { vm.addManualPlay(tr.id, tr.name, 1) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            "+1",
-                            color = SolcoColors.AccentMint,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 12.sp
-                        )
-                    }
                 }
             }
         }
     }
 
-    if (confirmAddFullAlbum) {
+    // Dedicated multi-track manual play selector sheet (zero accidental taps while scrolling!)
+    if (showBatchManualSheet) {
+        val selectedCounts = remember(canonId, showBatchManualSheet) { mutableStateMapOf<String, Int>() }
+        val totalSelectedPlays = selectedCounts.values.sum()
+        val totalSelectedTracks = selectedCounts.count { it.value > 0 }
+        val allActiveIds = remember(tracks, offDiscs) {
+            tracks.filter { it.second.disc !in offDiscs }.map { it.second.id }
+        }
+        val allSelected = allActiveIds.isNotEmpty() && allActiveIds.all { (selectedCounts[it] ?: 0) > 0 }
+
+        ModalBottomSheet(
+            onDismissRequest = { showBatchManualSheet = false },
+            containerColor = SolcoColors.BgSurface
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Segna ascolti manuali", style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            "Seleziona i brani ascoltati (es. da una reaction)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SolcoColors.TextSecondary
+                        )
+                    }
+                    TextButton(onClick = {
+                        if (allSelected) {
+                            selectedCounts.clear()
+                        } else {
+                            allActiveIds.forEach { tid ->
+                                if ((selectedCounts[tid] ?: 0) == 0) selectedCounts[tid] = 1
+                            }
+                        }
+                    }) {
+                        Text(
+                            if (allSelected) "Deseleziona" else "Tutti",
+                            color = SolcoColors.AccentCyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier.height(320.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    itemsIndexed(tracks, key = { _, t -> t.first }) { idx, (_, tr, plays) ->
+                        val cnt = selectedCounts[tr.id] ?: 0
+                        val checked = cnt > 0
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (checked) SolcoColors.AccentMint.copy(alpha = 0.10f) else SolcoColors.CardBg)
+                                .clickable {
+                                    if (checked) selectedCounts.remove(tr.id) else selectedCounts[tr.id] = 1
+                                }
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Checkbox(
+                                checked = checked,
+                                onCheckedChange = { on ->
+                                    if (on) selectedCounts[tr.id] = 1 else selectedCounts.remove(tr.id)
+                                }
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "${if (tr.num > 0) tr.num else idx + 1}. ${tr.name}",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "${formatInt(plays)} ascolti attuali",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SolcoColors.TextMuted
+                                )
+                            }
+                            if (checked) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(
+                                        onClick = {
+                                            if (cnt <= 1) selectedCounts.remove(tr.id)
+                                            else selectedCounts[tr.id] = cnt - 1
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Remove, contentDescription = "-1", tint = SolcoColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                    }
+                                    Text(
+                                        "+$cnt",
+                                        color = SolcoColors.AccentMint,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                    )
+                                    IconButton(
+                                        onClick = { if (cnt < 20) selectedCounts[tr.id] = cnt + 1 },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Add, contentDescription = "+1", tint = SolcoColors.AccentMint, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        val picked = tracks.mapNotNull { (_, tr, _) ->
+                            val c = selectedCounts[tr.id] ?: 0
+                            if (c > 0) tr.id to c else null
+                        }
+                        if (picked.isNotEmpty()) {
+                            pendingConfirmTracks = picked
+                            showBatchManualSheet = false
+                        }
+                    },
+                    enabled = totalSelectedPlays > 0,
+                    colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentMint),
+                    modifier = Modifier.fillMaxWidth().height(48.dp)
+                ) {
+                    Text(
+                        if (totalSelectedPlays > 0) "Continua (+$totalSelectedPlays su $totalSelectedTracks brani)"
+                        else "Seleziona almeno un brano",
+                        color = Color(0xFF07070D),
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    // Explicit final confirmation dialog before committing manual album plays
+    pendingConfirmTracks?.let { picked ->
+        val totalPlays = picked.sumOf { it.second }
+        val trackCount = picked.size
         AlertDialog(
-            onDismissRequest = { confirmAddFullAlbum = false },
-            title = { Text("Segna ascolto intero album?") },
+            onDismissRequest = { pendingConfirmTracks = null },
+            title = { Text("Conferma ascolti manuali") },
             text = {
-                Text("Aggiungerò +1 ascolto manuale a tutte le ${activeTracks.size} tracce attive di \"${album.name}\" (contando anche durata, album e tutti gli artisti/feat).")
+                Text(
+                    "Vuoi aggiungere +$totalPlays ${if (totalPlays == 1) "ascolto" else "ascolti"} su $trackCount ${if (trackCount == 1) "brano" else "brani"} di \"${album.name}\"?\nVerranno contati anche minuti, album e tutti gli artisti/feat."
+                )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    vm.addManualAlbumPlays(album.name, activeTracks.map { it.second.id })
-                    confirmAddFullAlbum = false
-                }) { Text("Aggiungi +1 a tutte", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold) }
+                    val flatIds = picked.flatMap { (tid, cnt) -> List(cnt) { tid } }
+                    vm.addManualAlbumPlays(album.name, flatIds)
+                    pendingConfirmTracks = null
+                }) { Text("Conferma", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmAddFullAlbum = false }) { Text("Annulla") }
+                TextButton(onClick = { pendingConfirmTracks = null }) { Text("Annulla") }
             }
         )
     }
@@ -1244,7 +1401,7 @@ fun TrackDetailScreen(
     val review = state.reviews["track:$canonSongId"]?.takeIf { it.del == 0 }
     var showReviewSheet by remember { mutableStateOf(false) }
     var showEditLocalSheet by remember { mutableStateOf(false) }
-    var showMultiAddDialog by remember { mutableStateOf(false) }
+    var showManualDialog by remember { mutableStateOf(false) }
 
     if (song == null) {
         EmptyPlaceholder(Icons.Rounded.MusicNote, "Brano non trovato", "Questo brano non è più presente.", "Indietro", onBack)
@@ -1264,8 +1421,21 @@ fun TrackDetailScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro", tint = SolcoColors.TextPrimary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro", tint = SolcoColors.TextPrimary)
+                }
+                IconButton(onClick = { showManualDialog = true }) {
+                    Icon(
+                        Icons.Rounded.PlaylistAdd,
+                        contentDescription = "Ascolti manuali",
+                        tint = SolcoColors.TextSecondary
+                    )
+                }
             }
         }
 
@@ -1317,28 +1487,6 @@ fun TrackDetailScreen(
                 review?.let {
                     val (ds, dm) = RatingEngine.displayScore(it, true)
                     ScoreBadge(score = ds, mood = dm, large = true)
-                }
-
-                // Manual play controls (+1 instant, +N custom, -1 undo manual)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { vm.addManualPlay(primaryTrackId, song.title, 1) },
-                        colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentMint)
-                    ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, tint = Color(0xFF07070D), modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("+1 ascolto", color = Color(0xFF07070D), fontWeight = FontWeight.ExtraBold)
-                    }
-                    OutlinedButton(onClick = { showMultiAddDialog = true }) {
-                        Text("+N", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold)
-                    }
-                    if (manualCount > 0) {
-                        OutlinedButton(onClick = { vm.removeLastManualPlay(canonSongId, song.title) }) {
-                            Icon(Icons.Rounded.Remove, contentDescription = "Rimuovi 1 manuale", tint = SolcoColors.AccentCoral, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(2.dp))
-                            Text("1", color = SolcoColors.AccentCoral, fontWeight = FontWeight.Bold)
-                        }
-                    }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1396,16 +1544,21 @@ fun TrackDetailScreen(
         }
     }
 
-    if (showMultiAddDialog) {
-        var countInput by remember { mutableStateOf("2") }
+    // Discreet manual plays dialog with explicit confirmation + undo option
+    if (showManualDialog) {
+        var countInput by remember { mutableStateOf("1") }
         AlertDialog(
-            onDismissRequest = { showMultiAddDialog = false },
-            title = { Text("Aggiungi più ascolti") },
+            onDismissRequest = { showManualDialog = false },
+            title = { Text("Ascolti manuali") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Quanti ascolti vuoi aggiungere a \"${song.title}\"?", style = MaterialTheme.typography.bodySmall, color = SolcoColors.TextSecondary)
+                    Text(
+                        "Quanti ascolti vuoi aggiungere a \"${song.title}\"?",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SolcoColors.TextSecondary
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(1, 2, 3, 5, 10).forEach { n ->
+                        listOf(1, 2, 3, 5).forEach { n ->
                             FilterChip(
                                 selected = countInput == n.toString(),
                                 onClick = { countInput = n.toString() },
@@ -1421,17 +1574,32 @@ fun TrackDetailScreen(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (manualCount > 0) {
+                        TextButton(
+                            onClick = {
+                                vm.removeLastManualPlay(canonSongId, song.title)
+                                showManualDialog = false
+                            },
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text(
+                                "Rimuovi ultimo ascolto manuale (-1 · hai $manualCount manuali)",
+                                color = SolcoColors.AccentCoral,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
                     val n = (countInput.toIntOrNull() ?: 1).coerceIn(1, 50)
                     vm.addManualPlay(primaryTrackId, song.title, n)
-                    showMultiAddDialog = false
-                }) { Text("Aggiungi", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold) }
+                    showManualDialog = false
+                }) { Text("Conferma (+${(countInput.toIntOrNull() ?: 1).coerceIn(1, 50)})", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { showMultiAddDialog = false }) { Text("Annulla") }
+                TextButton(onClick = { showManualDialog = false }) { Text("Annulla") }
             }
         )
     }

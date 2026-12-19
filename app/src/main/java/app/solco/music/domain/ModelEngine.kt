@@ -533,12 +533,14 @@ object ModelEngine {
         val spChunks = mutableListOf<ChunkRecord>()
         val manChunks = mutableListOf<ChunkRecord>()
         val lfmChunks = mutableListOf<ChunkRecord>()
+        val lbChunks = mutableListOf<ChunkRecord>()
         val locChunks = mutableListOf<ChunkRecord>()
         for (c in raw.chunks.values) {
             when {
                 c.src == "sp" -> spChunks.add(c)
                 c.src == "man" || c.id.startsWith("man:") -> manChunks.add(c)
-                c.src == "loc" || c.id.startsWith("loc:") || c.src == "lb" || c.id.startsWith("lb:") -> locChunks.add(c)
+                c.src == "lb" || c.id.startsWith("lb:") -> lbChunks.add(c)
+                c.src == "loc" || c.id.startsWith("loc:") -> locChunks.add(c)
                 else -> lfmChunks.add(c)
             }
         }
@@ -560,6 +562,7 @@ object ModelEngine {
         }
 
         val plays = mutableListOf<PlayEvent>()
+        val manualPlays = mutableListOf<PlayEvent>()
         data class UnresAcc(var count: Int, var first: Long, var last: Long)
         val unresMap = HashMap<String, UnresAcc>()
 
@@ -608,7 +611,8 @@ object ModelEngine {
             }
         }
 
-        // Manual plays (`man:YYYY-MM`): ALWAYS counted (never deduplicated away against Spotify/ListenBrainz/Last.fm)
+        // Manual plays (`man:YYYY-MM`): collected separately and appended AFTER cross-source dedup
+        // so manual plays are ALWAYS counted AND never cancel a real ListenBrainz/direct play!
         for (chunk in manChunks) {
             runCatching {
                 val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
@@ -617,7 +621,7 @@ object ModelEngine {
                     val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
                     val ms = row.getOrNull(1)?.jsonPrimitive?.longOrNull ?: 0L
                     val tid = row.getOrNull(2)?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
-                    plays.add(PlayEvent(ts, tid, ms, null, false))
+                    manualPlays.add(PlayEvent(ts, tid, ms, null, false))
                 }
             }
         }
@@ -642,37 +646,54 @@ object ModelEngine {
             }
         }
 
-        // Collect direct 'loc:' scrobbles separately so we can deduplicate them by BOTH raw ID AND canonical songId!
+        // Collect ListenBrainz ('lb:') and direct Android MediaSession ('loc:') separately so:
+        // - Cross-source duplicates (Spotify/Last.fm vs LB vs Direct) are cleanly removed
+        // - Back-to-back repeats of short songs (<5 min) within the SAME source are NEVER dropped!
+        val lbCandidatePlays = mutableListOf<PlayEvent>()
         val locCandidatePlays = mutableListOf<PlayEvent>()
-        if (locChunks.isNotEmpty()) {
+        if (lbChunks.isNotEmpty() || locChunks.isNotEmpty()) {
             val baseByNid = HashMap<String, MutableList<Long>>()
             for (p in plays) {
                 p.nameId?.let { baseByNid.getOrPut(it) { mutableListOf() }.add(p.ts) }
             }
-            val locSeen = HashSet<String>()
-            for (chunk in locChunks) {
-                runCatching {
-                    val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
-                    for (el in arr) {
-                        val row = el.jsonArray
-                        val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
-                        val nid = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
-                        if (!locSeen.add("$ts:$nid")) continue
-                        val (ignored, tid) = resolveName(nid)
-                        if (ignored) continue
-                        if (baseByNid[nid]?.any { abs(it - ts) <= 300L } == true) continue
-                        if (tid == null) {
-                            addUnresolved(nid, ts)
-                            continue
+            fun collectSource(chunks: List<ChunkRecord>, target: MutableList<PlayEvent>) {
+                val seen = HashSet<String>()
+                for (chunk in chunks) {
+                    runCatching {
+                        val arr = json.parseToJsonElement(chunk.dataJson).jsonArray
+                        for (el in arr) {
+                            val row = el.jsonArray
+                            val ts = row.getOrNull(0)?.jsonPrimitive?.longOrNull ?: continue
+                            val nid = row.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: continue
+                            if (!seen.add("$ts:$nid")) continue
+                            val (ignored, tid) = resolveName(nid)
+                            if (ignored) continue
+                            if (baseByNid[nid]?.any { abs(it - ts) <= 300L } == true) continue
+                            if (tid == null) {
+                                addUnresolved(nid, ts)
+                                continue
+                            }
+                            target.add(PlayEvent(ts, tid, 0L, nid, true))
                         }
-                        locCandidatePlays.add(PlayEvent(ts, tid, 0L, nid, true))
                     }
                 }
             }
+            collectSource(lbChunks, lbCandidatePlays)
+            collectSource(locChunks, locCandidatePlays)
         }
 
-        // Ensure stub track exists for every played trackId (including loc candidates)
+        // Ensure stub track exists for every played trackId (including manual, lb, and loc candidates)
         for (p in plays) {
+            if (!tracksMap.containsKey(p.trackId)) {
+                addTrack(TrackRecord(id = p.trackId, name = "…", st = "stub"))
+            }
+        }
+        for (p in manualPlays) {
+            if (!tracksMap.containsKey(p.trackId)) {
+                addTrack(TrackRecord(id = p.trackId, name = "…", st = "stub"))
+            }
+        }
+        for (p in lbCandidatePlays) {
             if (!tracksMap.containsKey(p.trackId)) {
                 addTrack(TrackRecord(id = p.trackId, name = "…", st = "stub"))
             }
@@ -773,27 +794,40 @@ object ModelEngine {
             versionBuckets.getOrPut(root) { mutableListOf() }.add(t.id)
         }
 
-        // Now deduplicate direct 'loc:' scrobbles against sp/lfm plays using CANONICAL songId (+/-300s)!
-        // This guarantees zero duplicates even when Spotify Extended History uses a different trackId/edition
-        // than Deezer/Single matched by the direct scrobbler, while preserving exact Spotify ms_played!
-        if (locCandidatePlays.isNotEmpty()) {
-            val byCanonSong = HashMap<String, MutableList<Long>>()
+        // Cross-source deduplication on CANONICAL songId:
+        // 1. Base (`sp:` / `lfm:`) suppresses `lb:` and `loc:` within +/-300s
+        // 2. Same-source repeats (`lb:` vs `lb:`, `loc:` vs `loc:`) ONLY dedup exact/near double-commits (<=25s),
+        //    so replaying any song (<5 min) back-to-back ALWAYS counts every play!
+        // 3. `lb:` suppresses duplicate `loc:` within +/-180s so Melo+ListenBrainz + Direct listener never double-count.
+        if (lbCandidatePlays.isNotEmpty() || locCandidatePlays.isNotEmpty()) {
+            val baseByCanonSong = HashMap<String, MutableList<Long>>()
             for (p in plays) {
                 val sid = songOf[p.trackId] ?: p.trackId
-                byCanonSong.getOrPut(sid) { mutableListOf() }.add(p.ts)
+                baseByCanonSong.getOrPut(sid) { mutableListOf() }.add(p.ts)
             }
+            val lbByCanonSong = HashMap<String, MutableList<Long>>()
+            for (lp in lbCandidatePlays) {
+                val sid = songOf[lp.trackId] ?: lp.trackId
+                if (baseByCanonSong[sid]?.any { abs(it - lp.ts) <= 300L } == true) continue
+                if (lbByCanonSong[sid]?.any { abs(it - lp.ts) <= 25L } == true) continue
+                plays.add(lp)
+                lbByCanonSong.getOrPut(sid) { mutableListOf() }.add(lp.ts)
+                lfmCount++
+            }
+            val locByCanonSong = HashMap<String, MutableList<Long>>()
             for (lp in locCandidatePlays) {
                 val sid = songOf[lp.trackId] ?: lp.trackId
-                val existingTsList = byCanonSong[sid]
-                if (existingTsList != null && existingTsList.any { abs(it - lp.ts) <= 300L }) {
-                    continue
-                }
+                if (baseByCanonSong[sid]?.any { abs(it - lp.ts) <= 300L } == true) continue
+                if (lbByCanonSong[sid]?.any { abs(it - lp.ts) <= 180L } == true) continue
+                if (locByCanonSong[sid]?.any { abs(it - lp.ts) <= 25L } == true) continue
                 plays.add(lp)
-                byCanonSong.getOrPut(sid) { mutableListOf() }.add(lp.ts)
+                locByCanonSong.getOrPut(sid) { mutableListOf() }.add(lp.ts)
                 lfmCount++
             }
         }
 
+        // Append all manual plays AFTER cross-source dedup so they ALWAYS count and NEVER suppress real scrobbles!
+        plays.addAll(manualPlays)
         plays.sortBy { it.ts }
 
         val songsMap = LinkedHashMap<String, ResolvedSong>()
@@ -810,6 +844,9 @@ object ModelEngine {
             val img = primaryAl?.img ?: vers.firstNotNullOfOrNull { it.albumId?.let { aid -> albumsMap[aid]?.img } }
             val date = vers.mapNotNull { it.albumId?.let { aid -> albumsMap[aid]?.date }?.takeIf { d -> d.isNotBlank() } }
                 .minOrNull().orEmpty()
+            val bestDur = primary.dur.takeIf { it > 0L }
+                ?: vers.firstNotNullOfOrNull { it.dur.takeIf { d -> d > 0L } }
+                ?: 0L
 
             val mainArtistIds = LinkedHashSet<String>()
             val allArtistMap = LinkedHashMap<String, String>()
@@ -840,7 +877,7 @@ object ModelEngine {
                 id = rootId,
                 title = primary.name,
                 versions = vers.map { it.id },
-                dur = primary.dur,
+                dur = bestDur,
                 img = img,
                 date = date,
                 artists = orderedArtists,
@@ -935,7 +972,12 @@ object ModelEngine {
         for (p in model.plays) {
             if (bounds != null && (p.ts < bounds.first || p.ts >= bounds.second)) continue
             val sid = model.songOf[p.trackId] ?: p.trackId
-            val durMs = if (p.ms > 0L) p.ms else (model.tracks[p.trackId]?.dur ?: 0L)
+            val durMs = when {
+                p.ms > 0L -> p.ms
+                (model.tracks[p.trackId]?.dur ?: 0L) > 0L -> model.tracks[p.trackId]!!.dur
+                (model.songs[sid]?.dur ?: 0L) > 0L -> model.songs[sid]!!.dur
+                else -> 0L
+            }
             val st = songStats.getOrPut(sid) { MutableSongStat(first = p.ts, last = p.ts) }
             st.n++
             st.ms += durMs

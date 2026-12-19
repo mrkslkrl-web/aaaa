@@ -635,6 +635,54 @@ class SolcoCoreEnginesTest {
             }
         }
     }
+
+    @Test
+    fun listenBrainzBackToBackRepeats_shortSongUnder5MinNeverDroppedAndManualNeverCancelsLb() {
+        val art = "1111111111111111111111"
+        val tr = "dz:999"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(art to ArtistRecord(art, "MACE", null, "ok")),
+            tracks = mapOf(tr to TrackRecord(tr, "Short Banger", null, 135_000L, null, """[["$art","MACE"]]""", null, "ok")),
+            names = mapOf("n1" to NameRecord("n1", "k1", "MACE", "Short Banger", "", tr, "ok")),
+            chunks = mapOf(
+                // 3 back-to-back plays of a 2:15 (135s) song on ListenBrainz + 1 manual play 30s after the 3rd!
+                "lb:2026-12" to ChunkRecord("lb:2026-12", "lb", """[[1700000000,"n1"],[1700000135,"n1"],[1700000270,"n1"]]""", 3),
+                "man:2026-12" to ChunkRecord("man:2026-12", "man", """[[1700000300,135000,"$tr"]]""", 1)
+            )
+        )
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+
+        // ALL 3 back-to-back ListenBrainz repeats + 1 manual play = 4 plays MUST count!
+        assertEquals(4, stats.totalPlays)
+        assertEquals(4, stats.artist[art]?.plays)
+        assertEquals(4L * 135_000L, stats.totalMs)
+    }
+
+    @Test
+    fun computeStats_fallsBackToCanonicalSongDurationWhenTrackVersionDurIsZero() {
+        val art = "1111111111111111111111"
+        val spTrack = "111111111111111111111a"
+        val dzStub = "dz:777"
+        val raw = RawStoreSnapshot(
+            artists = mapOf(art to ArtistRecord(art, "MACE", null, "ok")),
+            tracks = mapOf(
+                spTrack to TrackRecord(spTrack, "Calma", null, 240_000L, "ISRC123", """[["$art","MACE"]]""", null, "ok"),
+                dzStub to TrackRecord(dzStub, "Calma", null, 0L, "ISRC123", """[["$art","MACE"]]""", null, "ok")
+            ),
+            names = mapOf("n_dz" to NameRecord("n_dz", "k_dz", "MACE", "Calma", "", dzStub, "ok")),
+            chunks = mapOf(
+                "lb:2026-12" to ChunkRecord("lb:2026-12", "lb", """[[1700010000,"n_dz"],[1700010300,"n_dz"]]""", 2)
+            )
+        )
+        val model = ModelEngine.buildModel(raw)
+        val stats = ModelEngine.computeStats(model, "all")
+
+        assertEquals(2, stats.totalPlays)
+        // Even though dzStub had dur=0, computeStats MUST inherit canonical song duration (240s * 2 = 480s)
+        assertEquals(480_000L, stats.totalMs)
+        assertEquals(480_000L, stats.artist[art]?.ms)
+    }
 }
 
 

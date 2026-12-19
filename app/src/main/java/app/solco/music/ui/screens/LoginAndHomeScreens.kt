@@ -516,17 +516,17 @@ fun HomeScreen(
             }
         }
 
-        // Notices if needed
-        if (!hasDirectPerm) {
+        // Notices if needed (never nag for direct notification listener when ListenBrainz is already connected!)
+        if (!hasDirectPerm && state.listenBrainzConfig.user.isBlank()) {
             item {
                 ActionNoticeBanner(
                     icon = Icons.Rounded.Equalizer,
-                    text = "Attiva tracciamento diretto per contare anche Spotishit e ogni app musicale",
+                    text = "Attiva tracciamento diretto per contare ogni app musicale anche senza ListenBrainz",
                     tint = SolcoColors.AccentMint,
                     onClick = { onNavigate("settings") }
                 )
             }
-        } else if (!listenerConnected) {
+        } else if (hasDirectPerm && !listenerConnected && state.listenBrainzConfig.user.isBlank()) {
             item {
                 ActionNoticeBanner(
                     icon = Icons.Rounded.Equalizer,
