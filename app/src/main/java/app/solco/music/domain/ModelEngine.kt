@@ -853,10 +853,32 @@ object ModelEngine {
             if (prev != null) union(prev, t.id) else byIsrc[isrc] = t.id
         }
 
-        // Manual user joins
-        for (pair in mergeCfg.join) {
-            if (pair.size >= 2 && tracksMap.containsKey(pair[0]) && tracksMap.containsKey(pair[1])) {
-                union(pair[0], pair[1])
+        // Manual user joins: pair = [targetTrackId, sourceTrackId]
+        // Directed union guarantees target stays canonical root & preserves its metadata/reviews/albums
+        // while absorbing all plays from source (and any pre-merged versions of source).
+        val absorbedTracks = HashSet<String>()
+        if (mergeCfg.join.isNotEmpty()) {
+            val preBuckets = HashMap<String, MutableList<String>>()
+            for (tid in tracksMap.keys) {
+                preBuckets.getOrPut(find(tid)) { mutableListOf() }.add(tid)
+            }
+            for (pair in mergeCfg.join) {
+                if (pair.size < 2) continue
+                val targetId = pair[0]
+                val sourceId = pair[1]
+                if (targetId == sourceId) continue
+                if (!tracksMap.containsKey(targetId) || !tracksMap.containsKey(sourceId)) continue
+                val rTarget = find(targetId)
+                val rSource = find(sourceId)
+                if (rTarget != rSource) {
+                    val srcMembers = preBuckets.remove(rSource).orEmpty()
+                    absorbedTracks.addAll(srcMembers)
+                    absorbedTracks.add(sourceId)
+                    parent[rSource] = rTarget
+                    preBuckets.getOrPut(rTarget) { mutableListOf() }.addAll(srcMembers)
+                } else {
+                    absorbedTracks.add(sourceId)
+                }
             }
         }
 
@@ -937,24 +959,28 @@ object ModelEngine {
         val songsMap = LinkedHashMap<String, ResolvedSong>()
         for ((rootId, verIds) in versionBuckets) {
             val vers = verIds.mapNotNull { tracksMap[it] }.sortedWith(
-                compareByDescending<ResolvedTrack> { it.st == "ok" || it.st == "part" }
+                compareBy<ResolvedTrack> { if (it.id in absorbedTracks) 1 else 0 }
+                    .thenByDescending { it.st == "ok" || it.st == "part" }
+                    .thenBy { if (it.id.startsWith("loc_tr:")) 1 else 0 }
                     .thenBy { if (isSingleTrack(it)) 0 else 1 }
                     .thenBy { if (TextNormalizer.isSpotifyId(it.id)) 0 else 1 }
                     .thenBy { it.albumId?.let { aid -> albumsMap[aid]?.date }?.ifBlank { "9999" } ?: "9999" }
             )
             if (vers.isEmpty()) continue
-            val primary = vers.first()
+            val metaVers = vers.filter { it.id !in absorbedTracks }.ifEmpty { vers }
+            val primary = metaVers.first()
             val primaryAl = primary.albumId?.let { albumsMap[it] }
-            val img = primaryAl?.img ?: vers.firstNotNullOfOrNull { it.albumId?.let { aid -> albumsMap[aid]?.img } }
-            val date = vers.mapNotNull { it.albumId?.let { aid -> albumsMap[aid]?.date }?.takeIf { d -> d.isNotBlank() } }
+            val img = primaryAl?.img ?: metaVers.firstNotNullOfOrNull { it.albumId?.let { aid -> albumsMap[aid]?.img } }
+            val date = metaVers.mapNotNull { it.albumId?.let { aid -> albumsMap[aid]?.date }?.takeIf { d -> d.isNotBlank() } }
                 .minOrNull().orEmpty()
             val bestDur = primary.dur.takeIf { it > 0L }
+                ?: metaVers.firstNotNullOfOrNull { it.dur.takeIf { d -> d > 0L } }
                 ?: vers.firstNotNullOfOrNull { it.dur.takeIf { d -> d > 0L } }
                 ?: 0L
 
             val mainArtistIds = LinkedHashSet<String>()
             val allArtistMap = LinkedHashMap<String, String>()
-            for (v in vers) {
+            for (v in metaVers) {
                 val al = v.albumId?.let { albumsMap[it] }
                 val alArtistIds = al?.artists?.map { it.first }?.filter { it != VARIOUS_ARTISTS_ID }?.toSet().orEmpty()
                 val mainForTrack = v.artists.filter { it.first in alArtistIds }.ifEmpty { listOfNotNull(v.artists.firstOrNull()) }
@@ -967,11 +993,11 @@ object ModelEngine {
                 .map { it.key to it.value }
                 .sortedByDescending { it.first in mainArtistIds }
 
-            val canonAlbums = vers.mapNotNull { v ->
+            val canonAlbums = metaVers.mapNotNull { v ->
                 v.albumId?.let { albumCanon[it] ?: it }
             }.distinct()
 
-            val inAlbum = vers.any { v ->
+            val inAlbum = metaVers.any { v ->
                 val al = v.albumId?.let { albumsMap[it] }
                 al != null && al.st == "ok" && al.total >= ALBUM_MIN_TRACKS &&
                     al.artists.any { it.first in mainArtistIds }
@@ -987,7 +1013,7 @@ object ModelEngine {
                 artists = orderedArtists,
                 mainArtists = mainArtistIds,
                 albums = canonAlbums,
-                isSingle = vers.any { isSingleTrack(it) },
+                isSingle = metaVers.any { isSingleTrack(it) },
                 inAlbum = inAlbum,
                 resolved = vers.any { it.st == "ok" || it.st == "part" }
             )
@@ -1028,7 +1054,8 @@ object ModelEngine {
             lfmCount = lfmCount,
             years = years,
             firstPlay = plays.firstOrNull()?.ts ?: 0L,
-            manualPlayCounts = manualPlayCounts
+            manualPlayCounts = manualPlayCounts,
+            absorbedTracks = absorbedTracks
         )
     }
 
@@ -1095,6 +1122,13 @@ object ModelEngine {
 
         val finalSongs = songStats.mapValues { (_, v) -> SongStat(v.n, v.ms, v.first, v.last) }
 
+        fun isAbsorbedElsewhere(tid: String, albumId: String): Boolean {
+            if (tid !in model.absorbedTracks) return false
+            val sid = model.songOf[tid] ?: tid
+            val song = model.songs[sid] ?: return true
+            return albumId !in song.albums
+        }
+
         val finalAlbums = HashMap<String, AlbumStat>()
         for (al in model.albums.values) {
             if (al.aliasOf != null) continue
@@ -1107,6 +1141,7 @@ object ModelEngine {
             for (edId in al.editions) {
                 val ed = model.albums[edId] ?: continue
                 for (tid in ed.tracks) {
+                    if (isAbsorbedElsewhere(tid, al.id)) continue
                     if (seenDirectTids.add(tid)) {
                         directPlays += verPlays[tid] ?: 0
                     }
@@ -1124,6 +1159,7 @@ object ModelEngine {
                     skippedByDiscOff++
                     continue
                 }
+                if (isAbsorbedElsewhere(tid, al.id)) continue
                 val sid = model.songOf[tid] ?: tid
                 if (!seenSongs.add(sid)) continue
                 val st = finalSongs[sid]
@@ -1152,6 +1188,7 @@ object ModelEngine {
                 for (tid in ed.tracks) {
                     val disc = model.tracks[tid]?.disc ?: 1
                     if (disc in offDiscs) continue
+                    if (isAbsorbedElsewhere(tid, al.id)) continue
                     val sid = model.songOf[tid] ?: tid
                     if (!seenSongs.add(sid)) continue
                     val st = finalSongs[sid] ?: continue

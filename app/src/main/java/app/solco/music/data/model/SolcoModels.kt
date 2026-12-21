@@ -390,7 +390,8 @@ data class SolcoModel(
     val lfmCount: Int = 0,
     val years: List<Int> = emptyList(),
     val firstPlay: Long = 0L,
-    val manualPlayCounts: Map<String, Int> = emptyMap()
+    val manualPlayCounts: Map<String, Int> = emptyMap(),
+    val absorbedTracks: Set<String> = emptySet()
 )
 
 data class GoalProgress(

@@ -241,6 +241,44 @@ class SolcoViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun linkUnresolvedToExisting(nameId: String, targetSongId: String, targetTitle: String) {
+        viewModelScope.launch {
+            runCatching { repo.linkUnresolvedToExistingSong(nameId, targetSongId) }
+                .onSuccess { ok ->
+                    if (ok) showToast("Collegato a $targetTitle")
+                    else showToast("Impossibile collegare il brano")
+                }
+                .onFailure { showToast(it.message ?: "Errore collegamento brano") }
+        }
+    }
+
+    fun linkExistingSongToSong(
+        sourceSongId: String,
+        sourceTitle: String,
+        targetSongId: String,
+        targetTitle: String
+    ) {
+        viewModelScope.launch {
+            runCatching { repo.linkExistingSongToSong(sourceSongId, targetSongId) }
+                .onSuccess { ok ->
+                    if (ok) showToast("\"$sourceTitle\" collegato a \"$targetTitle\"")
+                    else showToast("Impossibile collegare questi brani")
+                }
+                .onFailure { showToast(it.message ?: "Errore collegamento brani") }
+        }
+    }
+
+    fun unlinkMergedTrack(targetTrackId: String, sourceTrackId: String, sourceLabel: String) {
+        viewModelScope.launch {
+            runCatching { repo.unlinkMergedTrack(targetTrackId, sourceTrackId) }
+                .onSuccess { ok ->
+                    if (ok) showToast("Scollegato: $sourceLabel")
+                    else showToast("Collegamento non trovato")
+                }
+                .onFailure { showToast(it.message ?: "Errore scollegamento") }
+        }
+    }
+
     fun linkUnresolvedAsLocal(
         nameId: String,
         title: String,

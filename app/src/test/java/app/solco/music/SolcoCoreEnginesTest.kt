@@ -5,6 +5,7 @@ import app.solco.music.data.model.ArtistRecord
 import app.solco.music.data.model.ChunkRecord
 import app.solco.music.data.model.GoalRule
 import app.solco.music.data.model.GoalsConfig
+import app.solco.music.data.model.KvRecord
 import app.solco.music.data.model.Mood
 import app.solco.music.data.model.NameRecord
 import app.solco.music.data.model.ReviewRecord
@@ -842,5 +843,129 @@ class SolcoCoreEnginesTest {
         val canonSong = model.songOf[t1]!!
         assertEquals(canonSong, model.songOf[t2])
         assertEquals(2, model.manualPlayCounts[canonSong])
+    }
+
+    @Test
+    fun manualDirectedSongMerge_preservesTargetMetadataCombinesPlaysAndIsolatesOldAlbum() {
+        val realArt = "1111111111111111111111"
+        val featArt = "2222222222222222222222"
+        val wrongArt = "3333333333333333333333"
+        val targetAlbum = "aaaaaaaaaaaaaaaaaaaaa1"
+        val oldLocalAlbum = "loc_al:nold12345"
+        val targetTrack = "ttttttttttttttttttttt1"
+        val sourceTrack = "loc_tr:nsrc12345"
+
+        val baseRaw = RawStoreSnapshot(
+            artists = mapOf(
+                realArt to ArtistRecord(realArt, "Tedua", null, "ok"),
+                featArt to ArtistRecord(featArt, "Sfera Ebbasta", null, "ok"),
+                wrongArt to ArtistRecord(wrongArt, "Artista Sbagliato", null, "ok")
+            ),
+            albums = mapOf(
+                targetAlbum to AlbumRecord(
+                    id = targetAlbum, name = "La Divina Commedia", type = "album", total = 1, date = "2023-06-02",
+                    img = "https://img/real.jpg", artistsJson = """[["$realArt","Tedua"]]""",
+                    tracksJson = """["$targetTrack"]""", st = "ok"
+                ),
+                oldLocalAlbum to AlbumRecord(
+                    id = oldLocalAlbum, name = "Rip Locale", type = "single", total = 1, date = "",
+                    img = null, artistsJson = """[["$wrongArt","Artista Sbagliato"]]""",
+                    tracksJson = """["$sourceTrack"]""", st = "ok"
+                )
+            ),
+            tracks = mapOf(
+                targetTrack to TrackRecord(
+                    targetTrack, "Hoe", targetAlbum, 190_000L, null,
+                    """[["$realArt","Tedua"],["$featArt","Sfera Ebbasta"]]""", null, "ok"
+                ),
+                sourceTrack to TrackRecord(
+                    sourceTrack, "Hoe (Demo Rip)", oldLocalAlbum, 185_000L, null,
+                    """[["$wrongArt","Artista Sbagliato"]]""", null, "ok"
+                )
+            ),
+            chunks = mapOf(
+                "sp:2026-12" to ChunkRecord(
+                    "sp:2026-12", "sp",
+                    """[[1700001000,190000,"$targetTrack"],[1700002000,190000,"$targetTrack"]]""", 2
+                ),
+                "man:2026-12" to ChunkRecord(
+                    "man:2026-12", "man",
+                    """[[1700003000,185000,"$sourceTrack"],[1700004000,185000,"$sourceTrack"],[1700005000,185000,"$sourceTrack"]]""", 3
+                )
+            )
+        )
+
+        val mergedRaw = baseRaw.copy(
+            kv = mapOf("merge" to KvRecord("merge", """{"join":[["$targetTrack","$sourceTrack"]],"split":[]}"""))
+        )
+        val mergedModel = ModelEngine.buildModel(mergedRaw)
+        val mergedStats = ModelEngine.computeStats(mergedModel, "all")
+
+        assertEquals(targetTrack, mergedModel.songOf[targetTrack])
+        assertEquals(targetTrack, mergedModel.songOf[sourceTrack])
+        assertTrue(sourceTrack in mergedModel.absorbedTracks)
+
+        val song = mergedModel.songs[targetTrack]!!
+        assertEquals("Hoe", song.title)
+        assertEquals("https://img/real.jpg", song.img)
+        assertEquals(listOf(realArt, featArt), song.artists.map { it.first })
+        assertEquals(listOf(targetAlbum), song.albums)
+
+        assertEquals(5, mergedStats.song[targetTrack]?.plays)
+        assertEquals(5, mergedStats.album[targetAlbum]?.totalPlays)
+        assertEquals(5, mergedStats.artist[realArt]?.plays)
+        assertEquals(5, mergedStats.artist[featArt]?.plays)
+        assertNull("Absorbed source's wrong artist must NOT gain target plays", mergedStats.artist[wrongArt])
+        assertNull("Absorbed source's old album must NOT inherit target plays", mergedStats.album[oldLocalAlbum])
+
+        // Unlinking restores original separate songs cleanly
+        val unlinkedModel = ModelEngine.buildModel(baseRaw)
+        val unlinkedStats = ModelEngine.computeStats(unlinkedModel, "all")
+        assertEquals(2, unlinkedStats.song[unlinkedModel.songOf[targetTrack]!!]?.plays)
+        assertEquals(3, unlinkedStats.song[unlinkedModel.songOf[sourceTrack]!!]?.plays)
+    }
+
+    @Test
+    fun unresolvedLinkedToExistingSong_countsPlaysImmediatelyOnTargetAndArtists() {
+        val art1 = "1111111111111111111111"
+        val art2 = "2222222222222222222222"
+        val targetTrack = "ttttttttttttttttttttt9"
+        val nid = "n99887766"
+
+        val beforeRaw = RawStoreSnapshot(
+            artists = mapOf(
+                art1 to ArtistRecord(art1, "Guè", null, "ok"),
+                art2 to ArtistRecord(art2, "Marracash", null, "ok")
+            ),
+            tracks = mapOf(
+                targetTrack to TrackRecord(
+                    targetTrack, "Brivido", null, 210_000L, null,
+                    """[["$art1","Guè"],["$art2","Marracash"]]""", null, "ok"
+                )
+            ),
+            names = mapOf(
+                nid to NameRecord(nid, "file locale brivido_rip", "File locale", "brivido_rip.mp3", "", null, "new")
+            ),
+            chunks = mapOf(
+                "sp:2026-12" to ChunkRecord("sp:2026-12", "sp", """[[1700001000,210000,"$targetTrack"]]""", 1),
+                "loc:2026-12" to ChunkRecord("loc:2026-12", "loc", """[[1700005000,"$nid"],[1700009000,"$nid"]]""", 2)
+            )
+        )
+
+        val beforeModel = ModelEngine.buildModel(beforeRaw)
+        assertEquals(1, beforeModel.unresolved.size)
+        assertEquals(2, beforeModel.unresolved[nid]?.count)
+
+        val afterRaw = beforeRaw.copy(
+            names = mapOf(
+                nid to beforeRaw.names[nid]!!.copy(tid = targetTrack, st = "ok")
+            )
+        )
+        val afterModel = ModelEngine.buildModel(afterRaw)
+        val afterStats = ModelEngine.computeStats(afterModel, "all")
+        assertTrue(afterModel.unresolved.isEmpty())
+        assertEquals(3, afterStats.song[afterModel.songOf[targetTrack]!!]?.plays)
+        assertEquals(3, afterStats.artist[art1]?.plays)
+        assertEquals(3, afterStats.artist[art2]?.plays)
     }
 }

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.RateReview
@@ -79,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.solco.music.data.model.Mood
 import app.solco.music.data.model.NoteRecord
+import app.solco.music.data.model.ResolvedSong
 import app.solco.music.data.model.ReviewRecord
 import app.solco.music.data.repository.SolcoUiSnapshot
 import app.solco.music.domain.ModelEngine
@@ -1480,6 +1482,8 @@ fun TrackDetailScreen(
     var showReviewSheet by remember { mutableStateOf(false) }
     var showEditLocalSheet by remember { mutableStateOf(false) }
     var showManualDialog by remember { mutableStateOf(false) }
+    var showLinkSongSheet by remember { mutableStateOf(false) }
+    var pendingMergeTarget by remember { mutableStateOf<ResolvedSong?>(null) }
 
     if (song == null) {
         Box(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
@@ -1488,8 +1492,22 @@ fun TrackDetailScreen(
         return
     }
 
-    val localTrackId = remember(song) { song.versions.firstOrNull { it.startsWith("loc_tr:") } }
-    val primaryTrackId = remember(song, canonSongId) { song.versions.firstOrNull() ?: canonSongId }
+    val localTrackId = remember(song, state.model.absorbedTracks) {
+        song.versions.firstOrNull { it.startsWith("loc_tr:") && it !in state.model.absorbedTracks }
+    }
+    val primaryTrackId = remember(song, canonSongId, state.model.absorbedTracks) {
+        song.versions.firstOrNull { it !in state.model.absorbedTracks } ?: song.versions.firstOrNull() ?: canonSongId
+    }
+    val linkedIntoThis = remember(state.mergeConfig, song, state.model.tracks) {
+        val verSet = song.versions.toSet()
+        state.mergeConfig.join.mapNotNull { pair ->
+            if (pair.size < 2) null
+            else if (pair[0] in verSet) {
+                val srcTrack = state.model.tracks[pair[1]]
+                Triple(pair[0], pair[1], srcTrack?.name ?: pair[1])
+            } else null
+        }
+    }
     val manualCount = remember(state.model, canonSongId) { vm.manualPlayCount(canonSongId) }
     val monthly = remember(state.model, song) {
         ModelEngine.monthlyActivity(state.model, song.versions.toSet(), 12)
@@ -1509,12 +1527,21 @@ fun TrackDetailScreen(
                 IconButton(onClick = onBack) {
                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro", tint = SolcoColors.TextPrimary)
                 }
-                IconButton(onClick = { showManualDialog = true }) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.PlaylistAdd,
-                        contentDescription = "Ascolti manuali",
-                        tint = SolcoColors.TextSecondary
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showLinkSongSheet = true }) {
+                        Icon(
+                            Icons.Rounded.Link,
+                            contentDescription = "Collega a un altro brano",
+                            tint = SolcoColors.TextSecondary
+                        )
+                    }
+                    IconButton(onClick = { showManualDialog = true }) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.PlaylistAdd,
+                            contentDescription = "Ascolti manuali",
+                            tint = SolcoColors.TextSecondary
+                        )
+                    }
                 }
             }
         }
@@ -1599,6 +1626,43 @@ fun TrackDetailScreen(
             }
         }
 
+        if (linkedIntoThis.isNotEmpty()) {
+            item {
+                GlassCard(accentColor = SolcoColors.AccentCyan) {
+                    Text("Brani collegati a questo", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        linkedIntoThis.forEach { (tgtId, srcId, srcLabel) ->
+                            val srcTrack = state.model.tracks[srcId]
+                            val srcArtists = srcTrack?.artists?.joinToString(", ") { it.second }.orEmpty()
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.White.copy(alpha = 0.04f))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(srcLabel, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    if (srcArtists.isNotBlank()) {
+                                        Text(srcArtists, style = MaterialTheme.typography.labelSmall, color = SolcoColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                TextButton(
+                                    onClick = { vm.unlinkMergedTrack(tgtId, srcId, srcLabel) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Scollega", color = SolcoColors.AccentCoral, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             GlassCard {
                 Text("Ascolti ultimi 12 mesi", style = MaterialTheme.typography.titleMedium)
@@ -1622,6 +1686,65 @@ fun TrackDetailScreen(
                 }
             }
         }
+    }
+
+    // Link this already-linked song into another already-linked song in the library
+    if (showLinkSongSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showLinkSongSheet = false },
+            containerColor = SolcoColors.BgSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Collega \"${song.title}\"", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Scegli un altro brano già collegato in cui unire i ${formatInt(stat?.plays ?: 0)} ascolti di questo brano.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SolcoColors.TextSecondary
+                )
+                ExistingSongPicker(
+                    state = state,
+                    excludeSongIds = setOf(canonSongId),
+                    hintTitle = song.title,
+                    hintArtist = song.artists.firstOrNull()?.second.orEmpty(),
+                    onSelect = { targetSong ->
+                        pendingMergeTarget = targetSong
+                    }
+                )
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    pendingMergeTarget?.let { targetSong ->
+        val srcPlays = stat?.plays ?: 0
+        val tgtPlays = state.statsAll.song[targetSong.id]?.plays ?: 0
+        val tgtArtists = targetSong.artists.joinToString(", ") { it.second }.ifBlank { "Artista sconosciuto" }
+        AlertDialog(
+            onDismissRequest = { pendingMergeTarget = null },
+            title = { Text("Unire questi due brani?") },
+            text = {
+                Text(
+                    "Tutti gli ascolti di \"${song.title}\" (${formatInt(srcPlays)} ascolti) verranno uniti a \"${targetSong.title}\" — $tgtArtists (${formatInt(tgtPlays)} ascolti).\n\nPotrai scollegarli in qualsiasi momento."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.linkExistingSongToSong(canonSongId, song.title, targetSong.id, targetSong.title)
+                    pendingMergeTarget = null
+                    showLinkSongSheet = false
+                }) {
+                    Text("Collega", color = SolcoColors.AccentPink, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingMergeTarget = null }) { Text("Annulla") }
+            }
+        )
     }
 
     // Discreet manual plays dialog with explicit confirmation + undo option

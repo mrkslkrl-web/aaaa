@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.EmojiEvents
 import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -103,6 +105,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.solco.music.data.model.GoalRule
+import app.solco.music.data.model.ResolvedSong
 import app.solco.music.data.model.UnresolvedEntry
 import app.solco.music.data.model.UwuTournament
 import app.solco.music.data.remote.MatchedTrackResult
@@ -1082,12 +1085,79 @@ fun PendingScreen(
     val entries = remember(state.model.unresolved) {
         state.model.unresolved.values.sortedByDescending { it.count }
     }
+    var activeTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Non collegati, 1 = Già collegati
     var selected by remember { mutableStateOf<UnresolvedEntry?>(null) }
     var searchResults by remember { mutableStateOf<List<MatchedTrackResult>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var customQuery by remember { mutableStateOf("") }
     var searchJob by remember { mutableStateOf<Job?>(null) }
+    var pendingUnresTarget by remember { mutableStateOf<Pair<UnresolvedEntry, ResolvedSong>?>(null) }
+
+    // Tab 1 ("Già collegati") state
+    var linkedQuery by rememberSaveable { mutableStateOf("") }
+    var showActiveMerges by rememberSaveable { mutableStateOf(false) }
+    var selectedLinkedSource by remember { mutableStateOf<ResolvedSong?>(null) }
+    var pendingSongMerge by remember { mutableStateOf<Pair<ResolvedSong, ResolvedSong>?>(null) }
+
     val scope = rememberCoroutineScope()
+
+    val activeMerges = remember(state.mergeConfig, state.model) {
+        state.mergeConfig.join.mapNotNull { pair ->
+            if (pair.size < 2) null
+            else {
+                val tgtId = pair[0]
+                val srcId = pair[1]
+                val tgtTrack = state.model.tracks[tgtId]
+                val srcTrack = state.model.tracks[srcId]
+                val tgtSong = state.model.songs[state.model.songOf[tgtId] ?: tgtId]
+                if (tgtTrack == null && srcTrack == null) null
+                else Triple(
+                    tgtId to srcId,
+                    srcTrack?.name ?: srcId,
+                    tgtSong?.title ?: tgtTrack?.name ?: tgtId
+                )
+            }
+        }
+    }
+
+    val filteredLinkedSongs = remember(state.model.songs, state.model.albums, state.statsAll.song, linkedQuery) {
+        val normQ = TextNormalizer.norm(linkedQuery)
+        val qTokens = normQ.split(" ").filter { it.isNotBlank() }
+        state.model.songs.values
+            .asSequence()
+            .filter { it.title.isNotBlank() && it.title != "?" && it.title != "…" }
+            .filter { s ->
+                if (qTokens.isEmpty()) true
+                else {
+                    val hay = buildString {
+                        append(TextNormalizer.norm(s.title))
+                        append(' ')
+                        s.artists.forEach { append(TextNormalizer.norm(it.second)); append(' ') }
+                        s.albums.forEach { aid ->
+                            state.model.albums[aid]?.name?.let { append(TextNormalizer.norm(it)); append(' ') }
+                        }
+                    }
+                    qTokens.all { it in hay }
+                }
+            }
+            .sortedWith(
+                compareByDescending<ResolvedSong> { s ->
+                    if (normQ.isEmpty()) 0
+                    else {
+                        val nt = TextNormalizer.norm(s.title)
+                        when {
+                            nt == normQ -> 3
+                            nt.startsWith(normQ) -> 2
+                            normQ in nt -> 1
+                            else -> 0
+                        }
+                    }
+                }.thenByDescending { state.statsAll.song[it.id]?.plays ?: 0 }
+                    .thenBy { it.title.lowercase() }
+            )
+            .take(120)
+            .toList()
+    }
 
     fun startsAsLocal(entry: UnresolvedEntry): Boolean =
         entry.artist.equals("File locale", true) ||
@@ -1117,11 +1187,15 @@ fun PendingScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Indietro") }
                 Column {
-                    Text("Da collegare", style = MaterialTheme.typography.headlineMedium)
-                    Text("${formatInt(entries.size)} brani in attesa", style = MaterialTheme.typography.bodyMedium)
+                    Text("Collega brani", style = MaterialTheme.typography.headlineMedium)
+                    Text(
+                        if (activeMerges.isEmpty()) "${formatInt(entries.size)} brani in attesa"
+                        else "${formatInt(entries.size)} in attesa · ${formatInt(activeMerges.size)} collegamenti",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
                 }
             }
-            if (entries.isNotEmpty()) {
+            if (activeTab == 0 && entries.isNotEmpty()) {
                 Button(
                     onClick = { vm.runMatcherNow() },
                     enabled = !state.matching,
@@ -1139,44 +1213,240 @@ fun PendingScreen(
             }
         }
 
-        if (entries.isEmpty()) {
-            EmptyPlaceholder(
-                icon = Icons.Rounded.CheckCircle,
-                title = "Tutto collegato!",
-                subtitle = "Ogni ascolto è stato abbinato correttamente al suo brano e artista."
+        // Top 2-tab switcher: Non collegati vs Già collegati
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = activeTab == 0,
+                onClick = { activeTab = 0 },
+                label = {
+                    Text(
+                        "Non collegati (${formatInt(entries.size)})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = SolcoColors.AccentCyan.copy(alpha = 0.22f),
+                    selectedLabelColor = SolcoColors.AccentCyan
+                ),
+                modifier = Modifier.weight(1f)
             )
+            FilterChip(
+                selected = activeTab == 1,
+                onClick = { activeTab = 1 },
+                label = {
+                    Text(
+                        "Già collegati",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = SolcoColors.AccentPink.copy(alpha = 0.22f),
+                    selectedLabelColor = SolcoColors.AccentPink,
+                    selectedLeadingIconColor = SolcoColors.AccentPink
+                ),
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        if (activeTab == 0) {
+            if (entries.isEmpty()) {
+                EmptyPlaceholder(
+                    icon = Icons.Rounded.CheckCircle,
+                    title = "Tutto collegato!",
+                    subtitle = "Nessun ascolto in attesa. Puoi comunque passare a \"Già collegati\" per unire due brani già in libreria."
+                )
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(entries, key = { it.nameId }) { item ->
+                        GlassCard(
+                            onClick = {
+                                selected = item
+                                customQuery = "${item.artist} ${item.track}".trim()
+                                searchResults = emptyList()
+                                if (startsAsLocal(item)) {
+                                    searchJob?.cancel()
+                                    searching = false
+                                } else {
+                                    launchCandidateSearch(item.nameId, item.artist, item.track, item.album)
+                                }
+                            },
+                            contentPadding = PaddingValues(12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.track, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        "${item.artist}${if (item.album.isNotBlank()) " · ${item.album}" else ""}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text("${item.count} ascolti", style = MaterialTheme.typography.labelSmall, color = SolcoColors.AccentAmber)
+                                }
+                                Icon(Icons.Rounded.Link, contentDescription = "Collega", tint = SolcoColors.AccentCyan)
+                            }
+                        }
+                    }
+                }
+            }
         } else {
-            LazyColumn(
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
+            // Tab 1: Link already-linked tracks to other already-linked tracks + manage active links
+            Column(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(entries, key = { it.nameId }) { item ->
-                    GlassCard(
-                        onClick = {
-                            selected = item
-                            customQuery = "${item.artist} ${item.track}".trim()
-                            searchResults = emptyList()
-                            if (startsAsLocal(item)) {
-                                searchJob?.cancel()
-                                searching = false
-                            } else {
-                                launchCandidateSearch(item.nameId, item.artist, item.track, item.album)
+                OutlinedTextField(
+                    value = linkedQuery,
+                    onValueChange = { linkedQuery = it },
+                    singleLine = true,
+                    placeholder = { Text("Cerca un brano già collegato…") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (linkedQuery.isNotEmpty()) {
+                            IconButton(onClick = { linkedQuery = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Pulisci")
                             }
-                        },
-                        contentPadding = PaddingValues(12.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.track, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    "${item.artist}${if (item.album.isNotBlank()) " · ${item.album}" else ""}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text("${item.count} ascolti", style = MaterialTheme.typography.labelSmall, color = SolcoColors.AccentAmber)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                )
+
+                LazyColumn(
+                    contentPadding = PaddingValues(top = 2.dp, bottom = 104.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (activeMerges.isNotEmpty()) {
+                        item(key = "active_merges_header") {
+                            GlassCard(
+                                onClick = { showActiveMerges = !showActiveMerges },
+                                glowBorder = true,
+                                accentColor = SolcoColors.AccentPink,
+                                contentPadding = PaddingValues(12.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "Collegamenti manuali (${activeMerges.size})",
+                                            fontWeight = FontWeight.Bold,
+                                            color = SolcoColors.AccentPink
+                                        )
+                                        Text(
+                                            if (showActiveMerges) "Tocca per nascondere" else "Tocca per vedere o scollegare",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = SolcoColors.TextSecondary
+                                        )
+                                    }
+                                    Icon(Icons.Rounded.LinkOff, contentDescription = null, tint = SolcoColors.AccentPink)
+                                }
+                                if (showActiveMerges) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        activeMerges.forEach { (pairIds, srcLabel, tgtLabel) ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color.White.copy(alpha = 0.04f))
+                                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(srcLabel, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("→ $tgtLabel", style = MaterialTheme.typography.labelSmall, color = SolcoColors.AccentCyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                TextButton(
+                                                    onClick = { vm.unlinkMergedTrack(pairIds.first, pairIds.second, srcLabel) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                                ) {
+                                                    Text("Scollega", color = SolcoColors.AccentCoral, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            Icon(Icons.Rounded.Link, contentDescription = "Collega", tint = SolcoColors.AccentCyan)
+                        }
+                    }
+
+                    if (filteredLinkedSongs.isEmpty()) {
+                        item(key = "linked_empty") {
+                            EmptyPlaceholder(
+                                icon = Icons.Rounded.Search,
+                                title = "Nessun brano trovato",
+                                subtitle = "Prova con un altro titolo, artista o album."
+                            )
+                        }
+                    } else {
+                        items(filteredLinkedSongs, key = { it.id }) { song ->
+                            val plays = state.statsAll.song[song.id]?.plays ?: 0
+                            val albumName = song.albums.firstOrNull()?.let { state.model.albums[it]?.name }.orEmpty()
+                            val isLocalOnly = song.versions.any { it.startsWith("loc_tr:") } &&
+                                song.versions.all { it.startsWith("loc_tr:") || it in state.model.absorbedTracks }
+                            GlassCard(
+                                onClick = { selectedLinkedSource = song },
+                                contentPadding = PaddingValues(10.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    CoverArt(url = song.img, name = song.title, size = 44.dp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                song.title,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (isLocalOnly) {
+                                                Text(
+                                                    "LOCALE",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = SolcoColors.AccentMint,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .background(SolcoColors.AccentMint.copy(alpha = 0.16f))
+                                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            buildString {
+                                                append(song.artists.joinToString(", ") { it.second }.ifBlank { "Artista sconosciuto" })
+                                                if (albumName.isNotBlank()) append(" · $albumName")
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = SolcoColors.TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${formatInt(plays)} ascolti",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = SolcoColors.AccentCyan
+                                        )
+                                    }
+                                    Icon(Icons.Rounded.Link, contentDescription = "Collega a un altro brano", tint = SolcoColors.AccentPink)
+                                }
+                            }
                         }
                     }
                 }
@@ -1184,9 +1454,11 @@ fun PendingScreen(
         }
     }
 
+    // Bottom sheet for UNRESOLVED -> Existing library song / Online / Local
     selected?.let { entry ->
-        var localMode by remember(entry.nameId) {
-            mutableStateOf(startsAsLocal(entry))
+        // 0 = Libreria (brani già collegati), 1 = Online (Spotify/Deezer), 2 = Locale (File locale/Inedito)
+        var mode by remember(entry.nameId) {
+            mutableIntStateOf(if (startsAsLocal(entry)) 2 else 1)
         }
         val cleanInitialTitle = remember(entry.nameId) {
             Regex("\\.(mp3|flac|m4a|wav|ogg|opus|aac|wma)$", RegexOption.IGNORE_CASE)
@@ -1209,27 +1481,40 @@ fun PendingScreen(
             Column(
                 modifier = Modifier
                     .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .imePadding()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("Collega \"${entry.track}\"", style = MaterialTheme.typography.titleLarge)
                 Text("${entry.artist} · ${entry.count} ascolti", style = MaterialTheme.typography.bodyMedium)
 
-                // Segmented mode selector: Online catalog search vs Local / Unreleased track
+                // 3-way segmented mode selector: Library (already-linked) vs Online vs Local
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     FilterChip(
-                        selected = !localMode,
+                        selected = mode == 0,
+                        onClick = { mode = 0 },
+                        label = { Text("Libreria", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) },
+                        leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(15.dp)) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SolcoColors.AccentPink.copy(alpha = 0.22f),
+                            selectedLabelColor = SolcoColors.AccentPink,
+                            selectedLeadingIconColor = SolcoColors.AccentPink
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = mode == 1,
                         onClick = {
-                            localMode = false
+                            mode = 1
                             if (searchResults.isEmpty() && !searching) {
                                 launchCandidateSearch(entry.nameId, cleanInitialArtist, cleanInitialTitle, entry.album)
                             }
                         },
-                        label = { Text("Cerca Spotify / Deezer", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("Online", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(15.dp)) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = SolcoColors.AccentCyan.copy(alpha = 0.22f),
                             selectedLabelColor = SolcoColors.AccentCyan,
@@ -1238,10 +1523,10 @@ fun PendingScreen(
                         modifier = Modifier.weight(1f)
                     )
                     FilterChip(
-                        selected = localMode,
-                        onClick = { localMode = true },
-                        label = { Text("File locale / Inedito", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
-                        leadingIcon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        selected = mode == 2,
+                        onClick = { mode = 2 },
+                        label = { Text("Locale", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) },
+                        leadingIcon = { Icon(Icons.Rounded.LibraryMusic, contentDescription = null, modifier = Modifier.size(15.dp)) },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = SolcoColors.AccentMint.copy(alpha = 0.22f),
                             selectedLabelColor = SolcoColors.AccentMint,
@@ -1251,97 +1536,126 @@ fun PendingScreen(
                     )
                 }
 
-                if (!localMode) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = customQuery,
-                            onValueChange = { customQuery = it },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                            placeholder = { Text("Cerca su Spotify / Deezer…") }
+                when (mode) {
+                    0 -> {
+                        Text(
+                            "Scegli un brano già collegato nella tua libreria: tutti gli ascolti passati e futuri andranno lì.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SolcoColors.TextSecondary
                         )
-                        IconButton(onClick = {
-                            launchCandidateSearch(entry.nameId, "", customQuery, "")
-                        }) {
-                            Icon(Icons.Rounded.Search, contentDescription = "Cerca", tint = SolcoColors.AccentCyan)
-                        }
+                        ExistingSongPicker(
+                            state = state,
+                            hintTitle = cleanInitialTitle,
+                            hintArtist = cleanInitialArtist,
+                            onSelect = { targetSong ->
+                                pendingUnresTarget = entry to targetSong
+                            }
+                        )
                     }
 
-                    if (searching) {
-                        Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = SolcoColors.AccentCyan)
-                        }
-                    } else if (searchResults.isEmpty()) {
-                        GlassCard(glowBorder = true, accentColor = SolcoColors.AccentMint, contentPadding = PaddingValues(14.dp)) {
-                            Text(
-                                "Nessun risultato su Spotify / Deezer",
-                                fontWeight = FontWeight.Bold,
-                                color = SolcoColors.AccentMint
+                    1 -> {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = customQuery,
+                                onValueChange = { customQuery = it },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                placeholder = { Text("Cerca su Spotify / Deezer…") }
                             )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                "È un file locale, un inedito o un mixtape? Salvalo una volta come brano locale e collegalo ai tuoi artisti (anche con feat): da oggi in poi Solco lo conterà sempre in automatico!",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SolcoColors.TextSecondary
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Button(
-                                onClick = { localMode = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentMint),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.Rounded.LibraryMusic, contentDescription = null, tint = Color(0xFF07070D), modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Salva come file locale / inedito", color = Color(0xFF07070D), fontWeight = FontWeight.Bold)
+                            IconButton(onClick = {
+                                launchCandidateSearch(entry.nameId, "", customQuery, "")
+                            }) {
+                                Icon(Icons.Rounded.Search, contentDescription = "Cerca", tint = SolcoColors.AccentCyan)
                             }
                         }
-                    } else {
-                        LazyColumn(modifier = Modifier.height(260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(searchResults, key = { it.trackId }) { cand ->
-                                GlassCard(
-                                    onClick = {
-                                        searchJob?.cancel()
-                                        vm.linkUnresolved(entry.nameId, cand)
-                                        selected = null
-                                    },
-                                    contentPadding = PaddingValues(10.dp)
+
+                        if (searching) {
+                            Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(color = SolcoColors.AccentCyan)
+                            }
+                        } else if (searchResults.isEmpty()) {
+                            GlassCard(glowBorder = true, accentColor = SolcoColors.AccentMint, contentPadding = PaddingValues(14.dp)) {
+                                Text(
+                                    "Nessun risultato su Spotify / Deezer",
+                                    fontWeight = FontWeight.Bold,
+                                    color = SolcoColors.AccentMint
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "Puoi collegarlo subito a un brano già presente nella tua libreria, oppure salvarlo come nuovo file locale / inedito.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = SolcoColors.TextSecondary
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                OutlinedButton(
+                                    onClick = { mode = 0 },
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        CoverArt(url = cand.albumImg, name = cand.title, size = 44.dp)
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(cand.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Icon(Icons.Rounded.Link, contentDescription = null, tint = SolcoColors.AccentPink, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Scegli tra i brani già collegati", color = SolcoColors.AccentPink, fontWeight = FontWeight.Bold)
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                Button(
+                                    onClick = { mode = 2 },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SolcoColors.AccentMint),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Rounded.LibraryMusic, contentDescription = null, tint = Color(0xFF07070D), modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Salva come file locale / inedito", color = Color(0xFF07070D), fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        } else {
+                            LazyColumn(modifier = Modifier.height(260.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(searchResults, key = { it.trackId }) { cand ->
+                                    GlassCard(
+                                        onClick = {
+                                            searchJob?.cancel()
+                                            vm.linkUnresolved(entry.nameId, cand)
+                                            selected = null
+                                        },
+                                        contentPadding = PaddingValues(10.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            CoverArt(url = cand.albumImg, name = cand.title, size = 44.dp)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(cand.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(
+                                                    "${cand.trackArtists.joinToString(", ") { it.second }} · ${cand.albumName.orEmpty()}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
                                             Text(
-                                                "${cand.trackArtists.joinToString(", ") { it.second }} · ${cand.albumName.orEmpty()}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                                if (cand.source == "sp") "Spotify" else "Deezer",
+                                                fontSize = 11.sp,
+                                                color = if (cand.source == "sp") SolcoColors.AccentMint else SolcoColors.AccentViolet,
+                                                fontWeight = FontWeight.Bold
                                             )
                                         }
-                                        Text(
-                                            if (cand.source == "sp") "Spotify" else "Deezer",
-                                            fontSize = 11.sp,
-                                            color = if (cand.source == "sp") SolcoColors.AccentMint else SolcoColors.AccentViolet,
-                                            fontWeight = FontWeight.Bold
-                                        )
                                     }
                                 }
                             }
                         }
                     }
-                } else {
-                    LocalTrackEditorForm(
-                        state = state,
-                        initialTitle = cleanInitialTitle,
-                        initialArtists = cleanInitialArtist,
-                        initialAlbum = entry.album,
-                        initialDurationMs = 180_000L,
-                        confirmLabel = "Salva e collega agli artisti",
-                        onConfirm = { title, artists, album, durMs ->
-                            searchJob?.cancel()
-                            vm.linkUnresolvedAsLocal(entry.nameId, title, artists, album, durMs)
-                            selected = null
-                        }
-                    )
+
+                    else -> {
+                        LocalTrackEditorForm(
+                            state = state,
+                            initialTitle = cleanInitialTitle,
+                            initialArtists = cleanInitialArtist,
+                            initialAlbum = entry.album,
+                            initialDurationMs = 180_000L,
+                            confirmLabel = "Salva e collega agli artisti",
+                            onConfirm = { title, artists, album, durMs ->
+                                searchJob?.cancel()
+                                vm.linkUnresolvedAsLocal(entry.nameId, title, artists, album, durMs)
+                                selected = null
+                            }
+                        )
+                    }
                 }
 
                 TextButton(
@@ -1355,6 +1669,244 @@ fun PendingScreen(
                     Text("Ignora questo brano", color = SolcoColors.AccentCoral)
                 }
                 Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    // Confirmation dialog for UNRESOLVED -> Existing library song
+    pendingUnresTarget?.let { (entry, targetSong) ->
+        val tgtPlays = state.statsAll.song[targetSong.id]?.plays ?: 0
+        val tgtArtists = targetSong.artists.joinToString(", ") { it.second }.ifBlank { "Artista sconosciuto" }
+        AlertDialog(
+            onDismissRequest = { pendingUnresTarget = null },
+            title = { Text("Collegare al brano?") },
+            text = {
+                Text(
+                    "\"${entry.track}\" (${formatInt(entry.count)} ascolti) verrà collegato a \"${targetSong.title}\" — $tgtArtists (${formatInt(tgtPlays)} ascolti)."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    searchJob?.cancel()
+                    vm.linkUnresolvedToExisting(entry.nameId, targetSong.id, targetSong.title)
+                    pendingUnresTarget = null
+                    selected = null
+                }) {
+                    Text("Collega", color = SolcoColors.AccentMint, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingUnresTarget = null }) { Text("Annulla") }
+            }
+        )
+    }
+
+    // Bottom sheet for ALREADY-LINKED -> ALREADY-LINKED song merge
+    selectedLinkedSource?.let { sourceSong ->
+        val srcPlays = state.statsAll.song[sourceSong.id]?.plays ?: 0
+        ModalBottomSheet(
+            onDismissRequest = { selectedLinkedSource = null },
+            containerColor = SolcoColors.BgSurface
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                    .imePadding(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Collega \"${sourceSong.title}\"", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Scegli il brano già collegato in cui unire i suoi ${formatInt(srcPlays)} ascolti.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SolcoColors.TextSecondary
+                )
+                ExistingSongPicker(
+                    state = state,
+                    excludeSongIds = setOf(sourceSong.id),
+                    hintTitle = sourceSong.title,
+                    hintArtist = sourceSong.artists.firstOrNull()?.second.orEmpty(),
+                    onSelect = { targetSong ->
+                        pendingSongMerge = sourceSong to targetSong
+                    }
+                )
+                Spacer(Modifier.height(14.dp))
+            }
+        }
+    }
+
+    // Confirmation dialog for ALREADY-LINKED -> ALREADY-LINKED song merge
+    pendingSongMerge?.let { (sourceSong, targetSong) ->
+        val srcPlays = state.statsAll.song[sourceSong.id]?.plays ?: 0
+        val tgtPlays = state.statsAll.song[targetSong.id]?.plays ?: 0
+        val tgtArtists = targetSong.artists.joinToString(", ") { it.second }.ifBlank { "Artista sconosciuto" }
+        AlertDialog(
+            onDismissRequest = { pendingSongMerge = null },
+            title = { Text("Unire questi due brani?") },
+            text = {
+                Text(
+                    "Tutti gli ascolti di \"${sourceSong.title}\" (${formatInt(srcPlays)} ascolti) verranno uniti a \"${targetSong.title}\" — $tgtArtists (${formatInt(tgtPlays)} ascolti).\n\nPotrai scollegarli in qualsiasi momento."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.linkExistingSongToSong(sourceSong.id, sourceSong.title, targetSong.id, targetSong.title)
+                    pendingSongMerge = null
+                    selectedLinkedSource = null
+                }) {
+                    Text("Collega", color = SolcoColors.AccentPink, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSongMerge = null }) { Text("Annulla") }
+            }
+        )
+    }
+}
+
+@Composable
+internal fun ExistingSongPicker(
+    state: SolcoUiSnapshot,
+    excludeSongIds: Set<String> = emptySet(),
+    hintTitle: String = "",
+    hintArtist: String = "",
+    emptyHint: String = "Nessun brano trovato nella tua libreria",
+    onSelect: (ResolvedSong) -> Unit
+) {
+    var query by remember(hintTitle, hintArtist, excludeSongIds) { mutableStateOf("") }
+
+    val candidates = remember(state.model.songs, state.model.albums, state.statsAll.song, excludeSongIds, hintTitle, hintArtist, query) {
+        val normQ = TextNormalizer.norm(query)
+        val qTokens = normQ.split(" ").filter { it.isNotBlank() }
+        val cleanHintTitle = TextNormalizer.cleanTrackTitle(hintTitle)
+        val hintTitleTokens = cleanHintTitle.split(" ").filter { it.length >= 2 }
+        val hintArtistNorm = TextNormalizer.norm(hintArtist)
+
+        state.model.songs.values
+            .asSequence()
+            .filter { it.id !in excludeSongIds && it.title.isNotBlank() && it.title != "?" && it.title != "…" }
+            .mapNotNull { song ->
+                val normTitle = TextNormalizer.norm(song.title)
+                val cleanTitle = TextNormalizer.cleanTrackTitle(song.title)
+                val normArtists = song.artists.joinToString(" ") { TextNormalizer.norm(it.second) }
+                val normAlbums = song.albums.mapNotNull { state.model.albums[it]?.name }.joinToString(" ") { TextNormalizer.norm(it) }
+
+                if (qTokens.isNotEmpty()) {
+                    val hay = "$normTitle $normArtists $normAlbums"
+                    if (!qTokens.all { it in hay }) return@mapNotNull null
+                }
+
+                var score = 0
+                if (normQ.isNotEmpty()) {
+                    if (normTitle == normQ || cleanTitle == normQ) score += 1000
+                    else if (normTitle.startsWith(normQ)) score += 600
+                    else if (normQ in normTitle) score += 300
+                } else {
+                    if (cleanHintTitle.isNotEmpty()) {
+                        if (cleanTitle == cleanHintTitle) score += 1000
+                        else if (cleanHintTitle in cleanTitle || cleanTitle in cleanHintTitle) score += 450
+                        else {
+                            val shared = hintTitleTokens.count { it in cleanTitle }
+                            score += shared * 120
+                        }
+                    }
+                    if (hintArtistNorm.isNotEmpty() && hintArtistNorm in normArtists) {
+                        score += 220
+                    }
+                }
+                song to score
+            }
+            .sortedWith(
+                compareByDescending<Pair<ResolvedSong, Int>> { it.second }
+                    .thenByDescending { state.statsAll.song[it.first.id]?.plays ?: 0 }
+                    .thenBy { it.first.title.lowercase() }
+            )
+            .take(60)
+            .map { it.first }
+            .toList()
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            singleLine = true,
+            placeholder = { Text("Cerca per titolo, artista o album…") },
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Pulisci")
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        if (candidates.isEmpty()) {
+            Box(
+                modifier = Modifier.fillMaxWidth().height(110.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(emptyHint, style = MaterialTheme.typography.bodySmall, color = SolcoColors.TextSecondary, textAlign = TextAlign.Center)
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().height(280.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(candidates, key = { it.id }) { song ->
+                    val plays = state.statsAll.song[song.id]?.plays ?: 0
+                    val albumName = song.albums.firstOrNull()?.let { state.model.albums[it]?.name }.orEmpty()
+                    val isLocalOnly = song.versions.any { it.startsWith("loc_tr:") } &&
+                        song.versions.all { it.startsWith("loc_tr:") || it in state.model.absorbedTracks }
+                    GlassCard(
+                        onClick = { onSelect(song) },
+                        contentPadding = PaddingValues(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CoverArt(url = song.img, name = song.title, size = 42.dp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        song.title,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isLocalOnly) {
+                                        Text(
+                                            "LOCALE",
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = SolcoColors.AccentMint,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(SolcoColors.AccentMint.copy(alpha = 0.16f))
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    buildString {
+                                        append(song.artists.joinToString(", ") { it.second }.ifBlank { "Artista sconosciuto" })
+                                        if (albumName.isNotBlank()) append(" · $albumName")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SolcoColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                "${formatInt(plays)}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = SolcoColors.AccentCyan
+                            )
+                        }
+                    }
+                }
             }
         }
     }

@@ -900,7 +900,7 @@ fun MoreScreen(
         MoreMenuItem("reviews", "Recensioni", "Album, singoli, artisti", Icons.Rounded.RateReview, SolcoColors.AccentViolet),
         MoreMenuItem("top", "Top", "Classifica a fasce", Icons.Rounded.EmojiEvents, SolcoColors.AccentGold),
         MoreMenuItem("uwu", "UwuFufu", "Tornei a eliminazione", Icons.Rounded.SportsKabaddi, SolcoColors.AccentPink),
-        MoreMenuItem("pending", "Da collegare", "Abbina brani", Icons.Rounded.Link, SolcoColors.AccentCoral, state.model.unresolved.size),
+        MoreMenuItem("pending", "Collega brani", "Abbina o unisci brani", Icons.Rounded.Link, SolcoColors.AccentCoral, state.model.unresolved.size),
         MoreMenuItem("import", "Importa storico", "JSON / ZIP Spotify", Icons.Rounded.UploadFile, SolcoColors.AccentMint),
         MoreMenuItem("settings", "Impostazioni", "Last.fm, Spotify, Foto", Icons.Rounded.Settings, SolcoColors.AccentAmber)
     )

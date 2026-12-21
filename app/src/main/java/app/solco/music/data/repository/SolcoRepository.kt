@@ -169,6 +169,11 @@ data class SolcoUiSnapshot(
         kv["top"]?.vJson?.let { runCatching { json.decodeFromString<Map<String, Map<String, Int>>>(it) }.getOrNull() }
             ?: emptyMap()
     }
+
+    val mergeConfig: MergeConfig by lazy {
+        kv["merge"]?.vJson?.let { runCatching { json.decodeFromString<MergeConfig>(it) }.getOrNull() }
+            ?: MergeConfig()
+    }
 }
 
 data class ImportSummary(
@@ -1121,6 +1126,119 @@ class SolcoRepository(
                 "st" to "ok", "tries" to updated.tries, "nt" to updated.nt
             )
         )
+    }
+
+    /**
+     * Links an unresolved scrobble (`NameRecord`) directly to an already-linked song in the user's library
+     * (Spotify, Deezer, or custom local track) with zero network search required.
+     */
+    suspend fun linkUnresolvedToExistingSong(nameId: String, targetSongId: String): Boolean = withContext(Dispatchers.IO) {
+        userWriteMutex.withLock {
+            val nr = namesMap[nameId] ?: return@withLock false
+            val model = _state.value.model
+            val targetCanon = model.songOf[targetSongId] ?: targetSongId
+            val targetSong = model.songs[targetCanon]
+            val targetTrackId = targetSong?.versions?.firstOrNull { it !in model.absorbedTracks }
+                ?: targetSong?.versions?.firstOrNull()
+                ?: targetSongId.takeIf { tracksMap.containsKey(it) || model.tracks.containsKey(it) }
+                ?: return@withLock false
+
+            val updated = nr.copy(tid = targetTrackId, st = "ok", u = System.currentTimeMillis())
+            namesMap[nameId] = updated
+            dao.upsertNames(
+                listOf(
+                    NameEntity(
+                        updated.id, updated.k, updated.artist, updated.track, updated.album,
+                        updated.tid, updated.st, updated.tries, updated.nt, updated.u
+                    )
+                )
+            )
+            rebuildModel()
+            writeAndSync(
+                "names",
+                updated.id,
+                mapOf(
+                    "id" to updated.id, "k" to updated.k, "artist" to updated.artist,
+                    "track" to updated.track, "album" to updated.album, "tid" to updated.tid,
+                    "st" to "ok", "tries" to updated.tries, "nt" to updated.nt
+                )
+            )
+            true
+        }
+    }
+
+    /**
+     * Links (merges) an already-linked song into another already-linked target song via `kv["merge"]`.
+     * Target keeps its canonical identity, title, cover, artists, and album while absorbing all plays
+     * from source (fully reversible via [unlinkMergedTrack]).
+     */
+    suspend fun linkExistingSongToSong(sourceSongId: String, targetSongId: String): Boolean = withContext(Dispatchers.IO) {
+        userWriteMutex.withLock {
+            val model = _state.value.model
+            val srcCanon = model.songOf[sourceSongId] ?: sourceSongId
+            val tgtCanon = model.songOf[targetSongId] ?: targetSongId
+            if (srcCanon == tgtCanon) return@withLock false
+
+            val srcSong = model.songs[srcCanon]
+            val tgtSong = model.songs[tgtCanon]
+            val sourceTrackId = srcSong?.versions?.firstOrNull { it !in model.absorbedTracks }
+                ?: srcSong?.versions?.firstOrNull()
+                ?: sourceSongId.takeIf { tracksMap.containsKey(it) || model.tracks.containsKey(it) }
+                ?: return@withLock false
+            val targetTrackId = tgtSong?.versions?.firstOrNull { it !in model.absorbedTracks }
+                ?: tgtSong?.versions?.firstOrNull()
+                ?: targetSongId.takeIf { tracksMap.containsKey(it) || model.tracks.containsKey(it) }
+                ?: return@withLock false
+            if (sourceTrackId == targetTrackId) return@withLock false
+
+            val srcVersions = srcSong?.versions?.toSet() ?: setOf(sourceTrackId)
+            val currentCfg = kvMap["merge"]?.vJson?.let {
+                runCatching { json.decodeFromString<MergeConfig>(it) }.getOrNull()
+            } ?: MergeConfig()
+
+            // Flatten existing chains so if A -> Source existed, it becomes A -> Target (no chains or cycles)
+            val newJoins = mutableListOf<List<String>>()
+            val seenPairs = HashSet<Pair<String, String>>()
+            for (pair in currentCfg.join) {
+                if (pair.size < 2) continue
+                val rawTgt = pair[0]
+                val rawSrc = pair[1]
+                val remappedTgt = if (rawTgt in srcVersions) targetTrackId else rawTgt
+                if (remappedTgt == rawSrc) continue
+                if (remappedTgt == sourceTrackId && rawSrc == targetTrackId) continue
+                if (seenPairs.add(remappedTgt to rawSrc)) {
+                    newJoins.add(listOf(remappedTgt, rawSrc))
+                }
+            }
+            if (seenPairs.add(targetTrackId to sourceTrackId)) {
+                newJoins.add(listOf(targetTrackId, sourceTrackId))
+            }
+            val newSplits = currentCfg.split.filterNot { it == sourceTrackId || it == targetTrackId }
+            val updatedCfg = MergeConfig(join = newJoins, split = newSplits)
+            putKv("merge", json.encodeToString(updatedCfg))
+            true
+        }
+    }
+
+    /**
+     * Reverts a manual song merge `[targetTrackId, sourceTrackId]` in `kv["merge"]`.
+     */
+    suspend fun unlinkMergedTrack(targetTrackId: String, sourceTrackId: String): Boolean = withContext(Dispatchers.IO) {
+        userWriteMutex.withLock {
+            val currentCfg = kvMap["merge"]?.vJson?.let {
+                runCatching { json.decodeFromString<MergeConfig>(it) }.getOrNull()
+            } ?: MergeConfig()
+            val remaining = currentCfg.join.filterNot { pair ->
+                pair.size >= 2 && (
+                    (pair[0] == targetTrackId && pair[1] == sourceTrackId) ||
+                        (pair[0] == sourceTrackId && pair[1] == targetTrackId)
+                    )
+            }
+            if (remaining.size == currentCfg.join.size) return@withLock false
+            val updatedCfg = currentCfg.copy(join = remaining)
+            putKv("merge", json.encodeToString(updatedCfg))
+            true
+        }
     }
 
     /**
